@@ -1,0 +1,1252 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { DEFAULT_NAMES } from './data/knowledgeBase';
+import { parseStaffList } from './lib/retrieval';
+import type { BaghdadNow } from './lib/baghdadTime';
+import {
+  createPendingSuggestion,
+  loadCustomNames,
+  loadMemory,
+  MAX_RULES,
+  saveCustomNames,
+  saveMemory,
+} from './lib/memory';
+import {
+  appendHistoryItem,
+  clearHistory,
+  deleteHistoryItem,
+  loadHistory,
+  loadHistoryBackup,
+  saveHistory,
+} from './lib/historyStore';
+import {
+  applyCustomThemeToDocument,
+  DEFAULT_THEME_CONFIG,
+  loadCustomTheme,
+  resetCustomThemeStorage,
+  saveCustomTheme,
+} from './lib/theme';
+import { loadProcessingMode, saveProcessingMode } from './lib/manualPrompt';
+import { proofreadArabicOutput } from './lib/arabicProofreader';
+import {
+  BOOK_TEMPLATE_DEFAULT_CATEGORIES,
+  type ActiveView,
+  type AuthStatus,
+  type CorrectionRecord,
+  type CustomThemeConfig,
+  type DynamicBookTemplate,
+  type GeneratedLetterRecord,
+  type HistoryMessage,
+  type HistoryRecord,
+  type MemoryStore,
+  type ProcessingMode,
+  type QuickActionId,
+  type RuleRecord,
+  type TemplateFieldValue,
+  type VehicleRecord,
+} from './types';
+import { Sidebar } from './components/Sidebar';
+import { Header } from './components/Header';
+import { ThreeRectanglesWorkspace } from './components/ThreeRectanglesWorkspace';
+import { BookTemplatesView } from './components/BookTemplatesView';
+import { MemoryView } from './components/MemoryView';
+import { StaffDirectoryView } from './components/StaffDirectoryView';
+import { UsageLogView } from './components/UsageLogView';
+import { TemplatesView } from './components/TemplatesView';
+import { KnowledgeView } from './components/KnowledgeView';
+import { SettingsView } from './components/SettingsView';
+import { ThemeCustomizerView } from './components/ThemeCustomizerView';
+import { LockScreen } from './components/LockScreen';
+import { OfflineBanner } from './components/OfflineBanner';
+
+const FALLBACK_AUTH_LIMITS = {
+  minUsernameLen: 2,
+  minOwnerPinLen: 4,
+  minOwnerInitialPasswordLen: 12,
+  minStandardPasswordLen: 8,
+};
+
+export default function App() {
+  const [activeView, setActiveView] = useState<ActiveView>('compose');
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+
+  // Full customizable theme persisted under new key (sadeed_custom_theme_v2)
+  const [themeConfig, setThemeConfig] = useState<CustomThemeConfig>(() =>
+    loadCustomTheme(),
+  );
+  const [processingMode, setProcessingMode] = useState<ProcessingMode>(() =>
+    loadProcessingMode(),
+  );
+
+  // Auth status & in-memory Bearer token (intentionally NOT stored in localStorage)
+  const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
+  const [sessionToken, setSessionToken] = useState<string | null>(null);
+
+  const userKey = authStatus?.user?.id || 'local';
+
+  // Per-user memory & 30-item capped history
+  const [memory, setMemory] = useState<MemoryStore>(() => loadMemory('local').memory);
+  const [memoryPersistent, setMemoryPersistent] = useState<boolean>(
+    () => loadMemory('local').persistent,
+  );
+  const [historyRecords, setHistoryRecords] = useState<HistoryRecord[]>(() =>
+    loadHistory('local'),
+  );
+  const [storageNotice, setStorageNotice] = useState('');
+
+  const [rawNames, setRawNames] = useState<string>(() =>
+    loadCustomNames(DEFAULT_NAMES),
+  );
+
+  const [originalText, setOriginalText] = useState('');
+  const [correctedText, setCorrectedText] = useState('');
+  const [summaryText, setSummaryText] = useState('');
+  const [isGeneralQuestion, setIsGeneralQuestion] = useState(false);
+  const [chatHistory, setChatHistory] = useState<HistoryMessage[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
+  const [clockOffsetMs, setClockOffsetMs] = useState(0);
+  const clockOffsetRef = useRef(0);
+  const activeAbortRef = useRef<AbortController | null>(null);
+  const requestSeqRef = useRef(0);
+
+  // Dynamic Book Templates & Generated Letters Store state
+  const [bookTemplates, setBookTemplates] = useState<DynamicBookTemplate[]>([]);
+  const [bookCategories, setBookCategories] = useState<string[]>([
+    ...BOOK_TEMPLATE_DEFAULT_CATEGORIES,
+  ]);
+  const [generatedLetters, setGeneratedLetters] = useState<GeneratedLetterRecord[]>([]);
+  const [loadingBookTemplates, setLoadingBookTemplates] = useState(false);
+
+  // Central Section Vehicles Registry state («عجلات القسم»)
+  const [vehicles, setVehicles] = useState<VehicleRecord[]>([]);
+  const [staffSectionTarget, setStaffSectionTarget] = useState<'staff' | 'vehicles'>('staff');
+  const [staffSectionNonce, setStaffSectionNonce] = useState(0);
+
+  // Abort any in-flight request when the app unmounts
+  useEffect(() => {
+    return () => {
+      activeAbortRef.current?.abort();
+    };
+  }, []);
+
+  // Apply custom theme CSS variables whenever themeConfig changes
+  useEffect(() => {
+    applyCustomThemeToDocument(themeConfig);
+    saveCustomTheme(themeConfig);
+  }, [themeConfig]);
+
+  // Reload per-user memory & history whenever active user changes
+  useEffect(() => {
+    const loaded = loadMemory(userKey);
+    setMemory(loaded.memory);
+    setMemoryPersistent(loaded.persistent);
+    setHistoryRecords(loadHistory(userKey));
+    setStorageNotice('');
+  }, [userKey]);
+
+  // Sync Baghdad clock from server
+  useEffect(() => {
+    let active = true;
+    const syncClock = async () => {
+      try {
+        const res = await fetch('/api/time', { cache: 'no-store' });
+        if (!res.ok) return;
+        const data = (await res.json()) as { serverEpochMs?: number };
+        if (!active) return;
+        if (typeof data.serverEpochMs === 'number') {
+          const offset = data.serverEpochMs - Date.now();
+          clockOffsetRef.current = offset;
+          setClockOffsetMs(offset);
+        }
+      } catch {
+        // Ignore transient clock sync failure
+      }
+    };
+
+    void syncClock();
+    const resync = window.setInterval(() => {
+      void syncClock();
+    }, 300000);
+
+    return () => {
+      active = false;
+      window.clearInterval(resync);
+    };
+  }, []);
+
+  // Fetch authentication status from server
+  const refreshAuthStatus = useCallback(async (tokenOverride?: string | null) => {
+    const activeToken = tokenOverride !== undefined ? tokenOverride : sessionToken;
+    try {
+      const headers: Record<string, string> = {};
+      if (activeToken) {
+        headers.Authorization = `Bearer ${activeToken}`;
+      }
+      const res = await fetch('/api/auth/status', {
+        cache: 'no-store',
+        headers,
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as AuthStatus;
+      setAuthStatus({
+        ...data,
+        limits: data.limits ?? FALLBACK_AUTH_LIMITS,
+      });
+    } catch {
+      // Offline / unreachable: stay open in local mode
+    }
+  }, [sessionToken]);
+
+  useEffect(() => {
+    void refreshAuthStatus();
+  }, [refreshAuthStatus]);
+
+  const authHeaders = useCallback(
+    (withJson = false): Record<string, string> => {
+      const h: Record<string, string> = {};
+      if (withJson) h['Content-Type'] = 'application/json';
+      if (sessionToken) h.Authorization = `Bearer ${sessionToken}`;
+      return h;
+    },
+    [sessionToken],
+  );
+
+  const loadBookTemplatesModule = useCallback(async () => {
+    if (authStatus?.lockEnabled && !authStatus.authenticated) return;
+    setLoadingBookTemplates(true);
+    try {
+      const headers = authHeaders(false);
+      const [tplRes, letRes, vehRes] = await Promise.all([
+        fetch('/api/book-templates', { cache: 'no-store', headers }),
+        fetch('/api/generated-letters', { cache: 'no-store', headers }),
+        fetch('/api/vehicles', { cache: 'no-store', headers }),
+      ]);
+      if (tplRes.ok) {
+        const data = (await tplRes.json()) as {
+          categories?: string[];
+          templates?: DynamicBookTemplate[];
+        };
+        if (Array.isArray(data.categories)) setBookCategories(data.categories);
+        if (Array.isArray(data.templates)) setBookTemplates(data.templates);
+      }
+      if (letRes.ok) {
+        const data = (await letRes.json()) as { letters?: GeneratedLetterRecord[] };
+        if (Array.isArray(data.letters)) setGeneratedLetters(data.letters);
+      }
+      if (vehRes.ok) {
+        const data = (await vehRes.json()) as { vehicles?: VehicleRecord[] };
+        if (Array.isArray(data.vehicles)) setVehicles(data.vehicles);
+      }
+    } catch {
+      // Keep UI responsive offline
+    } finally {
+      setLoadingBookTemplates(false);
+    }
+  }, [authHeaders, authStatus?.authenticated, authStatus?.lockEnabled]);
+
+  useEffect(() => {
+    void loadBookTemplatesModule();
+  }, [loadBookTemplatesModule]);
+
+  function handleAuthenticated(
+    token: string,
+    user: { id: string; username: string; role: 'owner' | 'standard' },
+  ) {
+    setSessionToken(token);
+    setAuthStatus((prev) =>
+      prev
+        ? { ...prev, hasOwner: true, authenticated: true, user }
+        : {
+            lockEnabled: false,
+            hasOwner: true,
+            authenticated: true,
+            user,
+            allowedSyncEmails: [],
+            limits: FALLBACK_AUTH_LIMITS,
+          },
+    );
+    void refreshAuthStatus(token);
+  }
+
+  async function handleLogout() {
+    try {
+      if (sessionToken) {
+        await fetch('/api/auth/logout', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${sessionToken}` },
+        });
+      }
+    } catch {
+      // ignore network error on logout
+    }
+    setSessionToken(null);
+    await refreshAuthStatus(null);
+  }
+
+  const staffEntries = useMemo(() => parseStaffList(rawNames), [rawNames]);
+  const reviewStaffCount = useMemo(
+    () => staffEntries.filter((e) => e.needsReview).length,
+    [staffEntries],
+  );
+
+  function persistMemory(next: MemoryStore): boolean {
+    setMemory(next);
+    const ok = saveMemory(next, userKey);
+    setMemoryPersistent(ok);
+    return ok;
+  }
+
+  function handleToggleDarkMode() {
+    setThemeConfig((prev) => ({ ...prev, isDark: !prev.isDark }));
+  }
+
+  function handleResetThemeDefaults() {
+    resetCustomThemeStorage();
+    setThemeConfig({ ...DEFAULT_THEME_CONFIG });
+  }
+
+  function handleChangeProcessingMode(mode: ProcessingMode) {
+    setProcessingMode(mode);
+    saveProcessingMode(mode);
+  }
+
+  function handleNamesChange(value: string) {
+    setRawNames(value);
+    saveCustomNames(value);
+  }
+
+  function handleResetDefaultNames() {
+    setRawNames(DEFAULT_NAMES);
+    saveCustomNames(DEFAULT_NAMES);
+  }
+
+  // Dynamic Book Templates CRUD Handlers
+  async function handleCreateBookTemplate(
+    payload: Omit<
+      DynamicBookTemplate,
+      'id' | 'createdAt' | 'updatedAt' | 'lastUsedAt' | 'createdBy'
+    >,
+  ): Promise<DynamicBookTemplate | null> {
+    try {
+      const res = await fetch('/api/book-templates', {
+        method: 'POST',
+        headers: authHeaders(true),
+        body: JSON.stringify(payload),
+      });
+      if (!res.ok) return null;
+      const data = (await res.json()) as {
+        template?: DynamicBookTemplate;
+        categories?: string[];
+      };
+      if (data.template) {
+        setBookTemplates((prev) => [data.template!, ...prev]);
+        if (Array.isArray(data.categories)) setBookCategories(data.categories);
+        return data.template;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  async function handleUpdateBookTemplate(
+    id: string,
+    payload: Partial<DynamicBookTemplate>,
+  ): Promise<DynamicBookTemplate | null> {
+    try {
+      const res = await fetch(`/api/book-templates/${encodeURIComponent(id)}`, {
+        method: 'PUT',
+        headers: authHeaders(true),
+        body: JSON.stringify(payload),
+      });
+      if (!res.ok) return null;
+      const data = (await res.json()) as {
+        template?: DynamicBookTemplate;
+        categories?: string[];
+      };
+      if (data.template) {
+        setBookTemplates((prev) =>
+          prev.map((t) => (t.id === id ? data.template! : t)),
+        );
+        if (Array.isArray(data.categories)) setBookCategories(data.categories);
+        return data.template;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  async function handleDeleteBookTemplate(id: string): Promise<boolean> {
+    try {
+      const res = await fetch(`/api/book-templates/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        headers: authHeaders(false),
+      });
+      if (!res.ok) return false;
+      setBookTemplates((prev) => prev.filter((t) => t.id !== id));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function handleDuplicateBookTemplate(
+    id: string,
+  ): Promise<DynamicBookTemplate | null> {
+    try {
+      const res = await fetch(
+        `/api/book-templates/${encodeURIComponent(id)}/duplicate`,
+        {
+          method: 'POST',
+          headers: authHeaders(false),
+        },
+      );
+      if (!res.ok) return null;
+      const data = (await res.json()) as { template?: DynamicBookTemplate };
+      if (data.template) {
+        setBookTemplates((prev) => [data.template!, ...prev]);
+        return data.template;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  async function handleToggleBookTemplate(
+    id: string,
+  ): Promise<DynamicBookTemplate | null> {
+    try {
+      const res = await fetch(
+        `/api/book-templates/${encodeURIComponent(id)}/toggle`,
+        {
+          method: 'PATCH',
+          headers: authHeaders(false),
+        },
+      );
+      if (!res.ok) return null;
+      const data = (await res.json()) as { template?: DynamicBookTemplate };
+      if (data.template) {
+        setBookTemplates((prev) =>
+          prev.map((t) => (t.id === id ? data.template! : t)),
+        );
+        return data.template;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  async function handleToggleFavoriteBookTemplate(
+    id: string,
+  ): Promise<DynamicBookTemplate | null> {
+    try {
+      const res = await fetch(
+        `/api/book-templates/${encodeURIComponent(id)}/favorite`,
+        {
+          method: 'PATCH',
+          headers: authHeaders(false),
+        },
+      );
+      if (!res.ok) return null;
+      const data = (await res.json()) as { template?: DynamicBookTemplate };
+      if (data.template) {
+        setBookTemplates((prev) =>
+          prev.map((t) => (t.id === id ? data.template! : t)),
+        );
+        return data.template;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  async function handleSaveGeneratedLetter(payload: {
+    templateId: string;
+    templateName: string;
+    category: string;
+    letterNumber?: string;
+    staffNames: string[];
+    finalText: string;
+    values: Record<string, TemplateFieldValue>;
+  }): Promise<GeneratedLetterRecord | null> {
+    try {
+      const res = await fetch('/api/generated-letters', {
+        method: 'POST',
+        headers: authHeaders(true),
+        body: JSON.stringify(payload),
+      });
+      if (!res.ok) return null;
+      const data = (await res.json()) as { letter?: GeneratedLetterRecord };
+      if (data.letter) {
+        setGeneratedLetters((prev) => [data.letter!, ...prev]);
+        setBookTemplates((prev) =>
+          prev.map((t) =>
+            t.id === payload.templateId
+              ? { ...t, lastUsedAt: data.letter!.createdAt }
+              : t,
+          ),
+        );
+        return data.letter;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  async function handleDeleteGeneratedLetter(id: string): Promise<boolean> {
+    try {
+      const res = await fetch(`/api/generated-letters/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        headers: authHeaders(false),
+      });
+      if (!res.ok) return false;
+      setGeneratedLetters((prev) => prev.filter((l) => l.id !== id));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  // Central Section Vehicles CRUD Handlers
+  async function handleCreateVehicle(payload: {
+    plateNumber: string;
+    vehicleType: string;
+    notes?: string;
+  }): Promise<{ ok: boolean; error?: string; vehicle?: VehicleRecord }> {
+    try {
+      const res = await fetch('/api/vehicles', {
+        method: 'POST',
+        headers: authHeaders(true),
+        body: JSON.stringify(payload),
+      });
+      const data = (await res.json()) as { vehicle?: VehicleRecord; error?: string };
+      if (!res.ok || !data.vehicle) {
+        return { ok: false, error: data.error || 'تعذّر إضافة العجلة.' };
+      }
+      setVehicles((prev) => [data.vehicle!, ...prev]);
+      return { ok: true, vehicle: data.vehicle };
+    } catch {
+      return { ok: false, error: 'تعذّر الاتصال بالخادم.' };
+    }
+  }
+
+  async function handleUpdateVehicle(
+    id: string,
+    payload: { plateNumber: string; vehicleType: string; notes?: string },
+  ): Promise<{ ok: boolean; error?: string; vehicle?: VehicleRecord }> {
+    try {
+      const res = await fetch(`/api/vehicles/${encodeURIComponent(id)}`, {
+        method: 'PUT',
+        headers: authHeaders(true),
+        body: JSON.stringify(payload),
+      });
+      const data = (await res.json()) as { vehicle?: VehicleRecord; error?: string };
+      if (!res.ok || !data.vehicle) {
+        return { ok: false, error: data.error || 'تعذّر تحديث العجلة.' };
+      }
+      setVehicles((prev) =>
+        prev.map((v) => (v.id === id ? data.vehicle! : v)),
+      );
+      return { ok: true, vehicle: data.vehicle };
+    } catch {
+      return { ok: false, error: 'تعذّر الاتصال بالخادم.' };
+    }
+  }
+
+  async function handleDeleteVehicle(id: string): Promise<boolean> {
+    try {
+      const res = await fetch(`/api/vehicles/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        headers: authHeaders(false),
+      });
+      if (!res.ok) return false;
+      setVehicles((prev) => prev.filter((v) => v.id !== id));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function handleOpenVehiclesManager() {
+    setStaffSectionTarget('vehicles');
+    setStaffSectionNonce((n) => n + 1);
+    setActiveView('staff');
+  }
+
+  function handleResetChat() {
+    setChatHistory([]);
+    setOriginalText('');
+    setCorrectedText('');
+    setSummaryText('');
+    setIsGeneralQuestion(false);
+    setError('');
+    setActiveView('compose');
+  }
+
+  // Memory v2: Pending suggestions, conflict detection, active/disabled/superseded rules
+  function handleProposeRule(text: string, cat: string) {
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    const { suggestion, conflict } = createPendingSuggestion(
+      trimmed,
+      cat,
+      memory.rules,
+      'إضافة يدوية',
+    );
+    persistMemory({
+      ...memory,
+      pendingSuggestions: [...(memory.pendingSuggestions ?? []), suggestion],
+      conflicts: conflict
+        ? [...(memory.conflicts ?? []), conflict]
+        : memory.conflicts ?? [],
+    });
+  }
+
+  function handleApproveSuggestion(suggestionId: string) {
+    const pending = memory.pendingSuggestions ?? [];
+    const target = pending.find((s) => s.id === suggestionId);
+    if (!target) return;
+    if (memory.rules.length >= MAX_RULES) return;
+
+    const newRule: RuleRecord = {
+      id: 'R' + Date.now().toString(36) + Math.random().toString(36).slice(2, 4),
+      time: new Date().toISOString(),
+      cat: target.cat || '*',
+      text: target.text,
+      status: 'active',
+    };
+
+    persistMemory({
+      ...memory,
+      rules: [...memory.rules, newRule],
+      pendingSuggestions: pending.filter((s) => s.id !== suggestionId),
+      conflicts: (memory.conflicts ?? []).map((cf) =>
+        cf.candidateId === suggestionId
+          ? { ...cf, resolved: true, resolution: 'keep_both' }
+          : cf,
+      ),
+    });
+  }
+
+  function handleRejectSuggestion(suggestionId: string) {
+    persistMemory({
+      ...memory,
+      pendingSuggestions: (memory.pendingSuggestions ?? []).filter(
+        (s) => s.id !== suggestionId,
+      ),
+      conflicts: (memory.conflicts ?? []).map((cf) =>
+        cf.candidateId === suggestionId
+          ? { ...cf, resolved: true, resolution: 'keep_existing' }
+          : cf,
+      ),
+    });
+  }
+
+  function handleToggleRuleStatus(ruleId: string, status: 'active' | 'disabled') {
+    persistMemory({
+      ...memory,
+      rules: memory.rules.map((r) =>
+        r.id === ruleId
+          ? {
+              ...r,
+              status,
+              ...(status === 'active' ? { supersededBy: undefined } : {}),
+            }
+          : r,
+      ),
+    });
+  }
+
+  function handleDeleteRule(id: string) {
+    persistMemory({
+      ...memory,
+      rules: memory.rules.filter((r) => r.id !== id),
+    });
+  }
+
+  function handleResolveConflict(
+    conflictId: string,
+    resolution: 'keep_existing' | 'replace_with_new' | 'keep_both',
+  ) {
+    const conflicts = memory.conflicts ?? [];
+    const target = conflicts.find((c) => c.id === conflictId);
+    if (!target || target.resolved) return;
+
+    const pending = memory.pendingSuggestions ?? [];
+    let nextRules = [...memory.rules];
+
+    if (resolution === 'replace_with_new') {
+      const newRuleId =
+        'R' + Date.now().toString(36) + Math.random().toString(36).slice(2, 4);
+      const newRule: RuleRecord = {
+        id: newRuleId,
+        time: new Date().toISOString(),
+        cat: target.cat || '*',
+        text: target.candidateText,
+        status: 'active',
+      };
+      nextRules = nextRules.map((r) =>
+        r.id === target.existingRuleId
+          ? { ...r, status: 'superseded', supersededBy: newRuleId }
+          : r,
+      );
+      if (nextRules.length < MAX_RULES) {
+        nextRules.push(newRule);
+      }
+    } else if (resolution === 'keep_both') {
+      if (nextRules.length < MAX_RULES) {
+        nextRules.push({
+          id: 'R' + Date.now().toString(36) + Math.random().toString(36).slice(2, 4),
+          time: new Date().toISOString(),
+          cat: target.cat || '*',
+          text: target.candidateText,
+          status: 'active',
+        });
+      }
+    }
+
+    persistMemory({
+      ...memory,
+      rules: nextRules,
+      pendingSuggestions: pending.filter((s) => s.id !== target.candidateId),
+      conflicts: conflicts.map((cf) =>
+        cf.id === conflictId ? { ...cf, resolved: true, resolution } : cf,
+      ),
+    });
+  }
+
+  function handleDeleteCorrection(id: string) {
+    persistMemory({
+      ...memory,
+      corrections: memory.corrections.filter((c) => c.id !== id),
+    });
+  }
+
+  function handleImportMemory(incoming: Partial<MemoryStore>): {
+    addedCorrections: number;
+    addedRules: number;
+  } {
+    const existingCorrIds = new Set(memory.corrections.map((c) => c.id));
+    const existingRuleIds = new Set(memory.rules.map((r) => r.id));
+
+    const newCorrections = (
+      Array.isArray(incoming.corrections) ? incoming.corrections : []
+    ).filter(
+      (c): c is CorrectionRecord =>
+        Boolean(c && typeof c.id === 'string' && typeof c.right === 'string') &&
+        !existingCorrIds.has(c.id),
+    );
+
+    const remainingRuleSlots = Math.max(0, MAX_RULES - memory.rules.length);
+    const newRules = (Array.isArray(incoming.rules) ? incoming.rules : [])
+      .filter(
+        (r): r is RuleRecord =>
+          Boolean(r && typeof r.id === 'string' && typeof r.text === 'string') &&
+          !existingRuleIds.has(r.id),
+      )
+      .slice(0, remainingRuleSlots)
+      .map((r) => ({ ...r, status: r.status ?? 'active' }));
+
+    persistMemory({
+      ...memory,
+      corrections: [...memory.corrections, ...newCorrections],
+      rules: [...memory.rules, ...newRules],
+    });
+
+    return {
+      addedCorrections: newCorrections.length,
+      addedRules: newRules.length,
+    };
+  }
+
+  function handleClearMemory() {
+    persistMemory({
+      corrections: [],
+      rules: [],
+      pendingSuggestions: [],
+      conflicts: [],
+    });
+  }
+
+  function handleClearRectangles() {
+    activeAbortRef.current?.abort();
+    activeAbortRef.current = null;
+    requestSeqRef.current += 1;
+    setLoading(false);
+    setOriginalText('');
+    setCorrectedText('');
+    setSummaryText('');
+    setIsGeneralQuestion(false);
+    setError('');
+  }
+
+  // History handlers (30-item cap, per-user, backup restore)
+  function recordHistoryEntry(entry: Omit<HistoryRecord, 'id' | 'timestamp'>) {
+    const item: HistoryRecord = {
+      id: 'H' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5),
+      timestamp: new Date().toISOString(),
+      ...entry,
+    };
+    const res = appendHistoryItem(userKey, historyRecords, item);
+    if (res.ok) {
+      setHistoryRecords(res.records);
+      setStorageNotice('');
+    } else {
+      setStorageNotice(res.error || 'تعذّر حفظ السجل.');
+    }
+  }
+
+  function handleDeleteHistoryRecord(id: string) {
+    const res = deleteHistoryItem(userKey, historyRecords, id);
+    if (res.ok) {
+      setHistoryRecords(res.records);
+      setStorageNotice('');
+    } else {
+      setStorageNotice(res.error || 'تعذّر حذف العنصر.');
+    }
+  }
+
+  function handleClearHistoryAll() {
+    const res = clearHistory(userKey);
+    if (res.ok) {
+      setHistoryRecords([]);
+      setStorageNotice('');
+    } else {
+      setStorageNotice(res.error || 'تعذّر مسح السجل.');
+    }
+  }
+
+  function handleRestoreHistoryBackup() {
+    const backup = loadHistoryBackup(userKey);
+    if (backup.length === 0) {
+      setStorageNotice('لا توجد نسخة احتياطية محفوظة لهذا المستخدم.');
+      return;
+    }
+    const res = saveHistory(userKey, backup);
+    if (res.ok) {
+      setHistoryRecords(res.records);
+      setStorageNotice('تمت استعادة السجل من النسخة الاحتياطية.');
+    } else {
+      setStorageNotice(res.error || 'تعذّرت استعادة النسخة الاحتياطية.');
+    }
+  }
+
+  function handleReopenHistoryRecord(record: HistoryRecord) {
+    setOriginalText(record.sourceText || '');
+    setCorrectedText(record.resultText || '');
+    setSummaryText(record.summaryText || '');
+    setIsGeneralQuestion(false);
+    setError('');
+    setActiveView('compose');
+  }
+
+  function handleManualApply(body: string, summary: string) {
+    const rawBody = body.trim();
+    const rawSummary = summary.trim();
+    const trimmedBody = rawBody
+      ? proofreadArabicOutput(rawBody, {
+          mode: 'letter',
+          addTerminalPunctuation: true,
+        }).text
+      : '';
+    const trimmedSummary = rawSummary
+      ? proofreadArabicOutput(rawSummary, {
+          mode: 'general',
+          addTerminalPunctuation: false,
+        }).text
+      : '';
+    setCorrectedText(trimmedBody);
+    setSummaryText(trimmedSummary);
+    setIsGeneralQuestion(false);
+    setError('');
+    if (trimmedBody) {
+      recordHistoryEntry({
+        operationType: 'نسخ يدوي',
+        sourceText: originalText.trim(),
+        resultText: trimmedBody,
+        summaryText: trimmedSummary || undefined,
+        mode: 'manual',
+      });
+    }
+  }
+
+  async function handleSubmit(overrideText?: string, quickAction?: QuickActionId) {
+    const trimmed = (
+      typeof overrideText === 'string' ? overrideText : originalText
+    ).trim();
+    if (!trimmed) {
+      setError('اكتب طلبك الإداري أو الصق نصاً للتصحيح التلقائي أولاً.');
+      return;
+    }
+
+    // Cancel any previous in-flight request cleanly
+    activeAbortRef.current?.abort();
+    const controller = new AbortController();
+    activeAbortRef.current = controller;
+    const reqSeq = ++requestSeqRef.current;
+
+    const CLIENT_TIMEOUT_MS = 48_000;
+    let didTimeout = false;
+    const timeoutId = window.setTimeout(() => {
+      didTimeout = true;
+      controller.abort();
+    }, CLIENT_TIMEOUT_MS);
+
+    setError('');
+    setLoading(true);
+
+    const previousLetter =
+      !isGeneralQuestion && correctedText.trim().length > 20
+        ? correctedText.trim()
+        : '';
+
+    // Send ONLY active rules to the AI engine
+    const activeMemoryPayload: MemoryStore = {
+      corrections: memory.corrections,
+      rules: memory.rules.filter((r) => (r.status ?? 'active') === 'active'),
+    };
+
+    try {
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+      };
+      if (sessionToken) {
+        headers.Authorization = `Bearer ${sessionToken}`;
+      }
+
+      const res = await fetch('/api/generate', {
+        method: 'POST',
+        headers,
+        signal: controller.signal,
+        body: JSON.stringify({
+          userRequest: trimmed,
+          history: chatHistory,
+          rawNames,
+          memory: activeMemoryPayload,
+          previousLetter,
+          quickAction,
+        }),
+      });
+
+      if (res.status === 401) {
+        await refreshAuthStatus();
+        throw new Error('انتهت جلسة الدخول أو التطبيق مقفل. يرجى تسجيل الدخول أولاً.');
+      }
+
+      const rawText = await res.text();
+      if (!rawText || !rawText.trim()) {
+        throw new Error(
+          res.ok
+            ? 'أعاد الخادم استجابة فارغة. يرجى إعادة المحاولة.'
+            : `تعذّر إتمام الطلب (رمز الحالة ${res.status}). يرجى إعادة المحاولة.`,
+        );
+      }
+
+      let data: {
+        reply?: unknown;
+        summary?: unknown;
+        isGeneralQuestion?: unknown;
+        intent?: 'write' | 'fix' | 'refine' | 'followup' | 'question';
+        detectedCategory?: string | null;
+        detectedType?: string;
+        modelUsed?: string;
+        error?: unknown;
+        dateInfo?: {
+          now?: BaghdadNow;
+        };
+      } | null = null;
+      try {
+        const parsed = JSON.parse(rawText);
+        if (parsed && typeof parsed === 'object') {
+          data = parsed;
+        }
+      } catch (parseErr) {
+        console.error('[handleSubmit] Invalid JSON from /api/generate:', {
+          status: res.status,
+          bodyPreview: rawText.slice(0, 300),
+          parseErr,
+        });
+        throw new Error(
+          res.ok
+            ? 'تعذّر قراءة رد الخدمة (تنسيق غير صالح).'
+            : `حدث خطأ في الاتصال بالخادم (${res.status}). يرجى المحاولة مرة أخرى.`,
+        );
+      }
+
+      if (!data) {
+        throw new Error('وصلت استجابة غير صالحة من الخادم. يرجى إعادة المحاولة.');
+      }
+
+      if (!res.ok) {
+        const serverErr =
+          typeof data.error === 'string' && data.error.trim()
+            ? data.error.trim()
+            : `تعذّر إتمام الطلب (رمز الحالة ${res.status}).`;
+        throw new Error(serverErr);
+      }
+
+      const reply = typeof data.reply === 'string' ? data.reply.trim() : '';
+      if (!reply) {
+        throw new Error('وصلت استجابة فارغة من الخدمة دون نص ناتج. يرجى إعادة المحاولة.');
+      }
+
+      if (reqSeq !== requestSeqRef.current) {
+        return;
+      }
+
+      const summary = typeof data.summary === 'string' ? data.summary.trim() : '';
+      const general = Boolean(data.isGeneralQuestion);
+
+      setOriginalText(trimmed);
+      setCorrectedText(reply);
+      setSummaryText(summary);
+      setIsGeneralQuestion(general);
+
+      setChatHistory((prev) => [
+        ...prev,
+        { role: 'user', content: trimmed },
+        { role: 'assistant', content: reply },
+      ]);
+
+      const opLabel =
+        data.intent === 'fix'
+          ? 'تصحيح تلقائي'
+          : data.intent === 'refine'
+            ? 'تحسين صياغة'
+            : data.intent === 'followup'
+              ? 'تعديل كتاب سابق'
+              : data.intent === 'question'
+                ? 'استفسار عام'
+                : 'إعداد كتاب';
+
+      recordHistoryEntry({
+        operationType: opLabel,
+        letterType: data.detectedType || undefined,
+        detectedCategory: data.detectedCategory || undefined,
+        sourceText: trimmed,
+        resultText: reply,
+        summaryText: summary || undefined,
+        mode: 'auto',
+      });
+    } catch (err: unknown) {
+      if (reqSeq !== requestSeqRef.current) {
+        return;
+      }
+      const isAbort =
+        (err instanceof DOMException && err.name === 'AbortError') ||
+        (err instanceof Error && err.name === 'AbortError');
+      if (isAbort && !didTimeout) {
+        // Cancelled deliberately by user (e.g. Clear button or new submit)
+        return;
+      }
+
+      let message: string;
+      if (didTimeout) {
+        message =
+          'انتهت مهلة انتظار الاستجابة من الخادم. يرجى التحقق من الاتصال وإعادة المحاولة.';
+      } else if (
+        err instanceof TypeError &&
+        /fetch|network|failed/i.test(err.message)
+      ) {
+        message =
+          'تعذّر الاتصال بالخادم حالياً. يرجى التحقق من الاتصال بالإنترنت وإعادة المحاولة.';
+      } else if (err instanceof Error && err.message.trim()) {
+        message = err.message;
+      } else {
+        message = 'تعذّر إتمام الطلب حالياً. يرجى المحاولة مرة أخرى.';
+      }
+
+      console.error('[handleSubmit] Request failed:', {
+        didTimeout,
+        isAbort,
+        error: err,
+        message,
+      });
+      setError(message);
+    } finally {
+      window.clearTimeout(timeoutId);
+      if (activeAbortRef.current === controller) {
+        activeAbortRef.current = null;
+      }
+      if (reqSeq === requestSeqRef.current) {
+        setLoading(false);
+      }
+    }
+  }
+
+  // Show lock screen only when lock is explicitly enabled and user is not authenticated
+  if (authStatus?.lockEnabled && !authStatus.authenticated) {
+    return (
+      <LockScreen
+        authStatus={authStatus}
+        onAuthenticated={handleAuthenticated}
+      />
+    );
+  }
+
+  const activeRulesCount = memory.rules.filter(
+    (r) => (r.status ?? 'active') === 'active',
+  ).length;
+  const pendingCount = (memory.pendingSuggestions ?? []).length;
+
+  return (
+    <div className="flex min-h-screen bg-transparent text-ink">
+      {/* Collapsible 3D Tactile Sidebar */}
+      <Sidebar
+        activeView={activeView}
+        onSelectView={setActiveView}
+        isOpen={sidebarOpen}
+        onClose={() => setSidebarOpen(false)}
+        memoryCount={memory.corrections.length + activeRulesCount + pendingCount}
+        reviewStaffCount={reviewStaffCount}
+        staffCount={staffEntries.length}
+        logCount={historyRecords.length}
+        clockOffsetMs={clockOffsetMs}
+        currentUsername={authStatus?.user?.username ?? null}
+        onLogout={authStatus?.authenticated ? handleLogout : undefined}
+      />
+
+      {/* Main App Canvas */}
+      <div className="flex min-w-0 flex-1 flex-col">
+        <OfflineBanner />
+
+        <Header
+          activeView={activeView}
+          onOpenSidebar={() => setSidebarOpen(true)}
+          onSelectView={setActiveView}
+          isDark={themeConfig.isDark}
+          onToggleTheme={handleToggleDarkMode}
+        />
+
+        <main
+          className={`mx-auto w-full flex-1 px-4 py-6 sm:px-8 sm:py-9 ${
+            activeView === 'compose' || activeView === 'bookTemplates'
+              ? 'max-w-[1440px]'
+              : 'max-w-6xl'
+          }`}
+        >
+          {activeView === 'compose' && (
+            <ThreeRectanglesWorkspace
+              originalText={originalText}
+              correctedText={correctedText}
+              summaryText={summaryText}
+              loading={loading}
+              error={error}
+              processingMode={processingMode}
+              rawNames={rawNames}
+              clockOffsetMs={clockOffsetMs}
+              vehicles={vehicles}
+              onOpenVehiclesManager={handleOpenVehiclesManager}
+              onOriginalChange={(val) => {
+                setOriginalText(val);
+                if (error) setError('');
+              }}
+              onCorrectedChange={(val) => setCorrectedText(val)}
+              onSummaryChange={(val) => setSummaryText(val)}
+              onSubmit={handleSubmit}
+              onManualApply={handleManualApply}
+              onClear={handleClearRectangles}
+            />
+          )}
+
+          {activeView === 'bookTemplates' && (
+            <BookTemplatesView
+              templates={bookTemplates}
+              categories={bookCategories}
+              generatedLetters={generatedLetters}
+              rawNames={rawNames}
+              loadingTemplates={loadingBookTemplates}
+              onCreateTemplate={handleCreateBookTemplate}
+              onUpdateTemplate={handleUpdateBookTemplate}
+              onDeleteTemplate={handleDeleteBookTemplate}
+              onDuplicateTemplate={handleDuplicateBookTemplate}
+              onToggleTemplate={handleToggleBookTemplate}
+              onToggleFavorite={handleToggleFavoriteBookTemplate}
+              onSaveGeneratedLetter={handleSaveGeneratedLetter}
+              onDeleteGeneratedLetter={handleDeleteGeneratedLetter}
+            />
+          )}
+
+          {activeView === 'memory' && (
+            <MemoryView
+              memory={memory}
+              persistent={memoryPersistent}
+              onProposeRule={handleProposeRule}
+              onApproveSuggestion={handleApproveSuggestion}
+              onRejectSuggestion={handleRejectSuggestion}
+              onToggleRuleStatus={handleToggleRuleStatus}
+              onDeleteRule={handleDeleteRule}
+              onResolveConflict={handleResolveConflict}
+              onDeleteCorrection={handleDeleteCorrection}
+              onImportMemory={handleImportMemory}
+              onClearMemory={handleClearMemory}
+            />
+          )}
+
+          {activeView === 'staff' && (
+            <StaffDirectoryView
+              rawNames={rawNames}
+              onChangeNames={handleNamesChange}
+              onResetDefault={handleResetDefaultNames}
+              vehicles={vehicles}
+              initialSection={staffSectionTarget}
+              sectionNavNonce={staffSectionNonce}
+              onCreateVehicle={handleCreateVehicle}
+              onUpdateVehicle={handleUpdateVehicle}
+              onDeleteVehicle={handleDeleteVehicle}
+            />
+          )}
+
+          {activeView === 'templates' && (
+            <TemplatesView
+              onUseTemplate={(promptText) => {
+                setOriginalText(promptText);
+                setCorrectedText('');
+                setSummaryText('');
+                setIsGeneralQuestion(false);
+                setActiveView('compose');
+              }}
+            />
+          )}
+
+          {activeView === 'knowledge' && <KnowledgeView />}
+
+          {activeView === 'log' && (
+            <UsageLogView
+              records={historyRecords}
+              onGoCompose={() => setActiveView('compose')}
+              onReopenRecord={handleReopenHistoryRecord}
+              onDeleteRecord={handleDeleteHistoryRecord}
+              onClearAll={handleClearHistoryAll}
+              onRestoreBackup={handleRestoreHistoryBackup}
+              storageNotice={storageNotice}
+            />
+          )}
+
+          {(activeView === 'settings' || activeView === 'theme') && (
+            <SettingsView
+              isDark={themeConfig.isDark}
+              onToggleTheme={handleToggleDarkMode}
+              themeConfig={themeConfig}
+              onChangeTheme={setThemeConfig}
+              onResetThemeDefaults={handleResetThemeDefaults}
+              processingMode={processingMode}
+              onChangeProcessingMode={handleChangeProcessingMode}
+              memory={memory}
+              onImportMemory={handleImportMemory}
+              authStatus={authStatus}
+              sessionToken={sessionToken}
+              onRefreshAuth={() => refreshAuthStatus()}
+              onAuthenticated={handleAuthenticated}
+            />
+          )}
+        </main>
+      </div>
+    </div>
+  );
+}

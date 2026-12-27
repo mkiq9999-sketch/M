@@ -1,0 +1,74 @@
+/**
+ * Central server-only AI model, request limit, and runtime configuration.
+ * API keys are always read exclusively from process.env and never hardcoded.
+ */
+
+export const AI_MODELS = {
+  primary: 'gemini-helium',
+  fallback: 'gemini-4-hydrogen',
+  fast: 'gemini-3.5-flash-lite',
+  transcribe: 'gemini-3.5-transcribe',
+  embedding: 'gemini-embedding-2',
+} as const;
+
+export const GENERATION_MODEL_CHAIN = [
+  AI_MODELS.fast,
+  AI_MODELS.primary,
+  AI_MODELS.fallback,
+] as const;
+
+export const REQUEST_TIMEOUTS = {
+  perModelMs: 20_000,
+  totalRequestMs: 42_000,
+} as const;
+
+export type ThinkingLevelOption = 'minimal' | 'low' | 'medium' | 'high';
+
+/**
+ * Resolves the safe thinking level for the selected model.
+ * Automatically downgrades MINIMAL to LOW on gemini-4-* models where MINIMAL is unsupported.
+ */
+export function resolveThinkingLevel(
+  model: string,
+  desired: ThinkingLevelOption,
+): ThinkingLevelOption {
+  if (/^gemini-4-/i.test(model) && desired === 'minimal') {
+    return 'low';
+  }
+  return desired;
+}
+
+export const BODY_LIMITS = {
+  standard: '1mb',
+  upload: '25mb',
+} as const;
+
+export const AUTH_LIMITS = {
+  minUsernameLen: 2,
+  minOwnerPinLen: 4,
+  minOwnerInitialPasswordLen: 12,
+  minStandardPasswordLen: 8,
+  sessionTtlMs: 12 * 60 * 60 * 1000, // 12 hours
+} as const;
+
+/**
+ * Parses TRUST_PROXY as a non-negative integer hop count.
+ * Never returns boolean true.
+ */
+export function getTrustProxyHops(): number {
+  const raw = process.env.TRUST_PROXY?.trim();
+  if (!raw || raw.toLowerCase() === 'true' || raw.toLowerCase() === 'false') {
+    return 0;
+  }
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed) || parsed < 0 || parsed > 10) {
+    return 0;
+  }
+  return parsed;
+}
+
+export function getGeminiApiKey(): string | null {
+  const key = process.env.GEMINI_API_KEY?.trim();
+  if (!key || key === 'MY_GEMINI_API_KEY') return null;
+  return key;
+}

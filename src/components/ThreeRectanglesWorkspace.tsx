@@ -1,0 +1,1878 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import type { KeyboardEvent } from 'react';
+import {
+  Copy,
+  Check,
+  Trash2,
+  Send,
+  Loader2,
+  FileText,
+  CheckCircle2,
+  AlignRight,
+  CalendarDays,
+  ClipboardCheck,
+  Users,
+  Sparkles,
+  UserCheck,
+  AlertTriangle,
+  Truck,
+  Plus,
+  X,
+  Eye,
+  ExternalLink,
+  ChevronDown,
+} from 'lucide-react';
+import { copyToClipboard } from '../lib/letterParser';
+import {
+  DISPATCH_DELEGATE_ROLES,
+  type DispatchDelegateItem,
+  type DispatchDelegateRole,
+  type ProcessingMode,
+  type QuickActionId,
+  type StaffSelectionValue,
+  type VehicleRecord,
+} from '../types';
+import { buildManualPrompt, parseManualPastedResponse } from '../lib/manualPrompt';
+import {
+  formatCalendarDate,
+  getBaghdadNow,
+  getCalendarWeekday,
+  parseIsoCalendarDate,
+} from '../lib/baghdadTime';
+import { parseStaffList } from '../lib/retrieval';
+import {
+  formatApprovedStaffInline,
+  resolveStaffSelection,
+} from '../lib/templateEngine';
+import {
+  buildOfficialDispatchLetter,
+  computeDispatchDatesPreview,
+  DISPATCH_DURATION_OPTIONS,
+  findRegisteredVehicleByPlate,
+  formatGovernoratePhrase,
+  parseNaturalDispatchText,
+  searchDispatchDestinations,
+  searchRegisteredVehiclesByPlate,
+} from '../lib/dispatchBuilder';
+import { StaffSearchInput } from './StaffSearchInput';
+import { ClearDatePicker } from './ClearDatePicker';
+import { proofreadGeneratedLetter } from '../lib/arabicProofreader';
+
+interface ThreeRectanglesWorkspaceProps {
+  originalText: string;
+  correctedText: string;
+  summaryText: string;
+  loading: boolean;
+  error: string;
+  processingMode: ProcessingMode;
+  rawNames?: string;
+  clockOffsetMs?: number;
+  vehicles?: VehicleRecord[];
+  onOpenVehiclesManager?: () => void;
+  onOriginalChange: (val: string) => void;
+  onCorrectedChange: (val: string) => void;
+  onSummaryChange: (val: string) => void;
+  onSubmit: (textToSend?: string, quickAction?: QuickActionId) => void;
+  onManualApply: (body: string, summary: string) => void;
+  onClear: () => void;
+}
+
+type CopyTarget =
+  | 'original'
+  | 'corrected'
+  | 'summary'
+  | 'prompt'
+  | 'posManagers'
+  | 'posStaff'
+  | 'mobashara'
+  | 'dispatch';
+type WorkspaceTask = 'assistant' | 'daily_position' | 'mobashara' | 'dispatch';
+
+const MAIN_TEXT_METRICS =
+  'w-full px-6 pb-7 pt-4 sm:px-8 sm:pb-8 sm:pt-5 text-[20px] sm:text-[21.5px] leading-[1.9] font-normal tracking-normal break-words whitespace-pre-wrap';
+
+const SUMMARY_TEXT_METRICS =
+  'w-full px-6 pb-6 pt-4 sm:px-8 sm:pb-7 sm:pt-4 text-[18.5px] sm:text-[20px] leading-[1.85] font-normal tracking-normal break-words whitespace-pre-wrap';
+
+function makeDelegateRow(role: DispatchDelegateRole = 'السيد'): DispatchDelegateItem {
+  return {
+    id: 'DEL_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6),
+    role,
+    staff: '',
+  };
+}
+
+export function ThreeRectanglesWorkspace({
+  originalText,
+  correctedText,
+  summaryText,
+  loading,
+  error,
+  processingMode,
+  rawNames = '',
+  clockOffsetMs = 0,
+  vehicles = [],
+  onOpenVehiclesManager,
+  onOriginalChange,
+  onCorrectedChange,
+  onSummaryChange,
+  onSubmit,
+  onManualApply,
+  onClear,
+}: ThreeRectanglesWorkspaceProps) {
+  const [workspaceTask, setWorkspaceTask] = useState<WorkspaceTask>('assistant');
+  const [copiedTarget, setCopiedTarget] = useState<CopyTarget | null>(null);
+  const [toastVisible, setToastVisible] = useState(false);
+  const [manualPromptText, setManualPromptText] = useState('');
+  const [manualPasteText, setManualPasteText] = useState('');
+  const toastTimerRef = useRef<number | null>(null);
+
+  const staffEntries = useMemo(() => parseStaffList(rawNames), [rawNames]);
+
+  // Daily Position Report («الموقف اليومي») independent state using Baghdad clock
+  const baghdadToday = useMemo(
+    () => getBaghdadNow(new Date(Date.now() + clockOffsetMs)),
+    [clockOffsetMs],
+  );
+  const [selectedPositionIso, setSelectedPositionIso] = useState<string>(
+    () => getBaghdadNow(new Date(Date.now() + clockOffsetMs)).isoDate,
+  );
+  const [managersPositionText, setManagersPositionText] = useState('');
+  const [staffPositionText, setStaffPositionText] = useState('');
+
+  // المباشرات («المباشرات») independent state inside workspace
+  const [mobLetterNumber, setMobLetterNumber] = useState('');
+  const [mobLetterDate, setMobLetterDate] = useState<string>(
+    () => getBaghdadNow(new Date(Date.now() + clockOffsetMs)).isoDate,
+  );
+  const [mobStaff, setMobStaff] = useState<StaffSelectionValue | ''>('');
+  const [mobResumptionDate, setMobResumptionDate] = useState<string>(
+    () => getBaghdadNow(new Date(Date.now() + clockOffsetMs)).isoDate,
+  );
+  const [mobResumptionTime, setMobResumptionTime] = useState<'ق.ظ' | 'ب.ظ'>('ق.ظ');
+  const [mobOutputText, setMobOutputText] = useState('');
+  const [mobError, setMobError] = useState('');
+  const [mobWarning, setMobWarning] = useState('');
+
+  // الإيفادات («الإيفادات») independent state inside workspace
+  const [dispGovernorate, setDispGovernorate] = useState('');
+  const [govDropdownOpen, setGovDropdownOpen] = useState(false);
+  const [govHighlightIdx, setGovHighlightIdx] = useState(0);
+  const govBoxRef = useRef<HTMLDivElement | null>(null);
+  const [dispDateIso, setDispDateIso] = useState<string>(
+    () => getBaghdadNow(new Date(Date.now() + clockOffsetMs)).isoDate,
+  );
+  const [dispDurationInput, setDispDurationInput] = useState('1');
+  const [dispPurpose, setDispPurpose] = useState('');
+  const [dispDelegates, setDispDelegates] = useState<DispatchDelegateItem[]>(() => [
+    makeDelegateRow('السيد'),
+  ]);
+  const [dispVehiclePlate, setDispVehiclePlate] = useState('');
+  const [dispVehicleType, setDispVehicleType] = useState('');
+  const [plateFocused, setPlateFocused] = useState(false);
+  const [dispOutputText, setDispOutputText] = useState('');
+  const [dispErrors, setDispErrors] = useState<string[]>([]);
+  const [dispWarnings, setDispWarnings] = useState<string[]>([]);
+  const [dispInputMode, setDispInputMode] = useState<'fields' | 'natural'>('fields');
+  const [dispNaturalText, setDispNaturalText] = useState('');
+  const [dispNaturalNotice, setDispNaturalNotice] = useState('');
+
+  function handleParseNaturalDispatch() {
+    const clean = dispNaturalText.trim();
+    if (!clean) {
+      setDispErrors(['أدخل نص طلب الإيفاد أولاً.']);
+      return;
+    }
+    const parsed = parseNaturalDispatchText(clean, staffEntries);
+    if (parsed.governorate) {
+      setDispGovernorate(parsed.governorate);
+    }
+    if (parsed.durationInput) {
+      setDispDurationInput(parsed.durationInput);
+    }
+    if (parsed.purpose) {
+      setDispPurpose(parsed.purpose);
+    }
+    if (parsed.delegates.length > 0) {
+      setDispDelegates(parsed.delegates);
+    }
+
+    const notices: string[] = [];
+    if (parsed.missingFields.length > 0) {
+      notices.push(`تنبيه: لم يتم العثور تلقائياً على (${parsed.missingFields.join('، ')}) في النص. يرجى مراجعتها أو إكمالها.`);
+    } else {
+      notices.push('تم استخراج البيانات بنجاح وتعبئتها في الحقول. يمكنك مراجعتها أو النقر على إنشاء الكتاب.');
+    }
+    if (parsed.extractedNames.length > 0) {
+      notices.push(`المنتسبون المطابقون في الدليل: ${parsed.extractedNames.join('، ')}.`);
+    }
+    setDispNaturalNotice(notices.join(' '));
+    setDispErrors([]);
+
+    const res = buildOfficialDispatchLetter({
+      governorate: parsed.governorate || dispGovernorate,
+      dispatchDateIso: dispDateIso,
+      durationInput: parsed.durationInput || dispDurationInput,
+      purpose: parsed.purpose || dispPurpose,
+      delegates: parsed.delegates.length > 0 ? parsed.delegates : dispDelegates,
+      vehiclePlate: dispVehiclePlate,
+      vehicleType: dispVehicleType,
+      staffEntries,
+    });
+    if (res.valid) {
+      setDispOutputText(res.letterText);
+    }
+  }
+
+  useEffect(() => {
+    function handleDocMouseDown(e: MouseEvent) {
+      if (govBoxRef.current && !govBoxRef.current.contains(e.target as Node)) {
+        setGovDropdownOpen(false);
+      }
+    }
+    document.addEventListener('mousedown', handleDocMouseDown);
+    return () => {
+      document.removeEventListener('mousedown', handleDocMouseDown);
+    };
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, []);
+
+  const hasDriverDelegate = useMemo(
+    () => dispDelegates.some((d) => d.role === 'السائق'),
+    [dispDelegates],
+  );
+
+  const filteredDestinations = useMemo(
+    () => searchDispatchDestinations(dispGovernorate),
+    [dispGovernorate],
+  );
+
+  const dispDatePreview = useMemo(
+    () => computeDispatchDatesPreview(dispDateIso, dispDurationInput),
+    [dispDateIso, dispDurationInput],
+  );
+
+  const matchedRegisteredVehicle = useMemo(
+    () => findRegisteredVehicleByPlate(dispVehiclePlate, vehicles),
+    [dispVehiclePlate, vehicles],
+  );
+
+  const plateSuggestions = useMemo(
+    () => searchRegisteredVehiclesByPlate(dispVehiclePlate, vehicles, 6),
+    [dispVehiclePlate, vehicles],
+  );
+
+  const liveDispatchResult = useMemo(
+    () =>
+      buildOfficialDispatchLetter({
+        governorate: dispGovernorate,
+        dispatchDateIso: dispDateIso,
+        durationInput: dispDurationInput,
+        purpose: dispPurpose,
+        delegates: dispDelegates,
+        vehiclePlate: dispVehiclePlate,
+        vehicleType: dispVehicleType,
+        staffEntries,
+      }),
+    [
+      dispGovernorate,
+      dispDateIso,
+      dispDurationInput,
+      dispPurpose,
+      dispDelegates,
+      dispVehiclePlate,
+      dispVehicleType,
+      staffEntries,
+    ],
+  );
+
+  async function handleCopy(target: CopyTarget, value: string) {
+    if (!value.trim()) return;
+    const ok = await copyToClipboard(value);
+    if (!ok) return;
+
+    setCopiedTarget(target);
+    setToastVisible(true);
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      setCopiedTarget(null);
+      setToastVisible(false);
+      toastTimerRef.current = null;
+    }, 1600);
+  }
+
+  function handleOpenDailyPositionTask() {
+    setWorkspaceTask('daily_position');
+    setSelectedPositionIso(baghdadToday.isoDate);
+  }
+
+  function handleOpenMobasharaTask() {
+    setWorkspaceTask('mobashara');
+    if (!mobLetterDate) setMobLetterDate(baghdadToday.isoDate);
+    if (!mobResumptionDate) setMobResumptionDate(baghdadToday.isoDate);
+    setMobError('');
+  }
+
+  function handleOpenDispatchTask() {
+    setWorkspaceTask('dispatch');
+    if (!dispDateIso) setDispDateIso(baghdadToday.isoDate);
+    setDispErrors([]);
+  }
+
+  function handleGenerateDailyPosition() {
+    const parsed = parseIsoCalendarDate(selectedPositionIso);
+    if (!parsed) return;
+    const { weekdayName } = getCalendarWeekday(parsed.year, parsed.month, parsed.day);
+    const dateFormatted = formatCalendarDate(parsed.year, parsed.month, parsed.day);
+    const protectedTokens = [weekdayName, dateFormatted];
+
+    setManagersPositionText(
+      proofreadGeneratedLetter(
+        `نرفق لكم الموقف اليومي الخاص بالسادة المسؤولين ليوم (${weekdayName}) الموافق (${dateFormatted})، للتفضل بالعلم مع التقدير.`,
+        protectedTokens,
+        true,
+      ).text,
+    );
+    setStaffPositionText(
+      proofreadGeneratedLetter(
+        `نرفق لكم الموقف اليومي الخاص بالمنتسبين ليوم (${weekdayName}) الموافق (${dateFormatted})، للتفضل بالعلم مع التقدير.`,
+        protectedTokens,
+        true,
+      ).text,
+    );
+  }
+
+  function handleGenerateMobashara() {
+    const cleanNum = mobLetterNumber.trim();
+    if (!cleanNum) {
+      setMobError('أدخل رقم الكتاب أولاً.');
+      return;
+    }
+
+    const parsedLetterDate = parseIsoCalendarDate(mobLetterDate);
+    if (!parsedLetterDate) {
+      setMobError('اختر تاريخ الكتاب بشكل صحيح.');
+      return;
+    }
+
+    if (!mobStaff) {
+      setMobError('ابحث عن المنتسب واختره من قاعدة البيانات المعتمدة أولاً.');
+      return;
+    }
+
+    const matchedStaff = resolveStaffSelection(mobStaff, staffEntries);
+    if (!matchedStaff) {
+      setMobError('المنتسب المحدد غير موجود في قاعدة البيانات المعتمدة.');
+      return;
+    }
+
+    const parsedResDate = parseIsoCalendarDate(mobResumptionDate);
+    if (!parsedResDate) {
+      setMobError('اختر تاريخ المباشرة بشكل صحيح.');
+      return;
+    }
+
+    const letterDateFmt = formatCalendarDate(
+      parsedLetterDate.year,
+      parsedLetterDate.month,
+      parsedLetterDate.day,
+    );
+    const resumptionDateFmt = formatCalendarDate(
+      parsedResDate.year,
+      parsedResDate.month,
+      parsedResDate.day,
+    );
+    const staffInline = formatApprovedStaffInline(matchedStaff);
+
+    setMobError('');
+    setMobWarning(
+      matchedStaff.needsReview
+        ? `تنبيه: الرقم الوظيفي للمنتسب «${matchedStaff.name}» موسوم للمراجعة (تحقق من عدم التكرار).`
+        : '',
+    );
+    const rawMobasharaText = `إشارة إلى كتابكم ذي العدد (${cleanNum}) في (${letterDateFmt})، باشر السيد (${staffInline}) في مقر عمله بتاريخ (${resumptionDateFmt}) (${mobResumptionTime})، للتفضل بالعلم والاطلاع.`;
+    const proofreadMobashara = proofreadGeneratedLetter(
+      rawMobasharaText,
+      [
+        cleanNum,
+        letterDateFmt,
+        matchedStaff.name,
+        matchedStaff.employeeId,
+        resumptionDateFmt,
+        mobResumptionTime,
+        'ق.ظ',
+        'ب.ظ',
+      ],
+      true,
+    ).text;
+
+    setMobOutputText(proofreadMobashara);
+  }
+
+  function handleClearMobashara() {
+    setMobLetterNumber('');
+    setMobLetterDate(baghdadToday.isoDate);
+    setMobStaff('');
+    setMobResumptionDate(baghdadToday.isoDate);
+    setMobResumptionTime('ق.ظ');
+    setMobOutputText('');
+    setMobError('');
+    setMobWarning('');
+  }
+
+  // Dispatch («الإيفادات») handlers
+  function handleVehiclePlateChange(nextPlate: string) {
+    setDispVehiclePlate(nextPlate);
+    const matched = findRegisteredVehicleByPlate(nextPlate, vehicles);
+    if (matched) {
+      setDispVehicleType(matched.vehicleType);
+    } else if (matchedRegisteredVehicle && !matched) {
+      // Clear previously auto-filled type only if plate stopped matching
+      setDispVehicleType('');
+    }
+    if (dispErrors.length > 0) setDispErrors([]);
+  }
+
+  function handleSelectRegisteredVehicle(veh: VehicleRecord) {
+    setDispVehiclePlate(veh.plateNumber);
+    setDispVehicleType(veh.vehicleType);
+    setPlateFocused(false);
+    if (dispErrors.length > 0) setDispErrors([]);
+  }
+
+  function handleAddDelegateRow() {
+    setDispDelegates((prev) => [...prev, makeDelegateRow('السيد')]);
+    if (dispErrors.length > 0) setDispErrors([]);
+  }
+
+  function handleRemoveDelegateRow(id: string) {
+    setDispDelegates((prev) => (prev.length <= 1 ? prev : prev.filter((d) => d.id !== id)));
+    if (dispErrors.length > 0) setDispErrors([]);
+  }
+
+  function handleUpdateDelegateRole(id: string, role: DispatchDelegateRole) {
+    setDispDelegates((prev) => prev.map((d) => (d.id === id ? { ...d, role } : d)));
+    if (dispErrors.length > 0) setDispErrors([]);
+  }
+
+  function handleUpdateDelegateStaff(id: string, staff: StaffSelectionValue | '') {
+    setDispDelegates((prev) => prev.map((d) => (d.id === id ? { ...d, staff } : d)));
+    if (dispErrors.length > 0) setDispErrors([]);
+  }
+
+  function handleConfirmDispatchLetter() {
+    if (!liveDispatchResult.valid) {
+      setDispErrors(liveDispatchResult.errors);
+      return;
+    }
+    setDispErrors([]);
+    setDispWarnings(liveDispatchResult.warnings);
+    setDispOutputText(liveDispatchResult.letterText);
+  }
+
+  function handleClearDispatch() {
+    setDispGovernorate('');
+    setDispDateIso(baghdadToday.isoDate);
+    setDispDurationInput('1');
+    setDispPurpose('');
+    setDispDelegates([makeDelegateRow('السيد')]);
+    setDispVehiclePlate('');
+    setDispVehicleType('');
+    setDispOutputText('');
+    setDispErrors([]);
+    setDispWarnings([]);
+  }
+
+  function handleExecute() {
+    if (!originalText.trim()) return;
+    if (processingMode === 'manual') {
+      const built = buildManualPrompt(originalText);
+      setManualPromptText(built);
+      return;
+    }
+    onSubmit();
+  }
+
+  function handleApplyManualPaste() {
+    if (!manualPasteText.trim()) return;
+    const parsed = parseManualPastedResponse(manualPasteText);
+    onManualApply(parsed.body, parsed.summary);
+    setManualPasteText('');
+    setManualPromptText('');
+  }
+
+  function handleOriginalKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
+    const isEnterSubmit =
+      (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) ||
+      (e.key === 'Enter' && !e.shiftKey);
+
+    if (isEnterSubmit && !loading && originalText.trim()) {
+      e.preventDefault();
+      handleExecute();
+    }
+  }
+
+  function handleClear() {
+    setCopiedTarget(null);
+    setToastVisible(false);
+    setManualPromptText('');
+    setManualPasteText('');
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
+    onClear();
+  }
+
+  const hasAnyContent = Boolean(
+    originalText.trim() || correctedText.trim() || summaryText.trim(),
+  );
+
+  const govPreview = formatGovernoratePhrase(dispGovernorate);
+  const plateTrimmed = dispVehiclePlate.trim();
+  const isUnregisteredPlate = Boolean(
+    plateTrimmed && !matchedRegisteredVehicle,
+  );
+
+  function handleSelectGovernorate(label: string) {
+    setDispGovernorate(label);
+    setGovDropdownOpen(false);
+    setGovHighlightIdx(0);
+    if (dispErrors.length > 0) setDispErrors([]);
+  }
+
+  function handleGovKeyDown(e: KeyboardEvent<HTMLInputElement>) {
+    if (!govDropdownOpen && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+      e.preventDefault();
+      setGovDropdownOpen(true);
+      setGovHighlightIdx(0);
+      return;
+    }
+    if (!govDropdownOpen || filteredDestinations.length === 0) {
+      if (e.key === 'Escape') setGovDropdownOpen(false);
+      return;
+    }
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      setGovHighlightIdx((prev) => (prev + 1) % filteredDestinations.length);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      setGovHighlightIdx((prev) =>
+        prev - 1 < 0 ? filteredDestinations.length - 1 : prev - 1,
+      );
+    } else if (e.key === 'Enter') {
+      const target = filteredDestinations[govHighlightIdx];
+      if (target) {
+        e.preventDefault();
+        handleSelectGovernorate(target.label);
+      }
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      setGovDropdownOpen(false);
+    }
+  }
+
+  return (
+    <div className="flex w-full flex-col gap-6 sm:gap-7">
+      {/* Task Mode Switcher: AI Workspace vs Independent «الموقف اليومي» vs «المباشرات» vs «الإيفادات» */}
+      <div className="no-print flex flex-wrap items-center justify-between gap-3">
+        <div
+          role="tablist"
+          aria-label="خيارات المهام"
+          className="flex flex-wrap items-center gap-2.5"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={workspaceTask === 'assistant'}
+            onClick={() => setWorkspaceTask('assistant')}
+            className={`flex h-11 items-center gap-2.5 px-5 text-[15.5px] font-bold ${
+              workspaceTask === 'assistant' ? 'primary-action' : 'btn-secondary'
+            }`}
+          >
+            <Sparkles className="h-5 w-5" strokeWidth={2.1} />
+            <span>التصحيح وصياغة الكتب</span>
+          </button>
+
+          <button
+            type="button"
+            role="tab"
+            aria-selected={workspaceTask === 'daily_position'}
+            onClick={handleOpenDailyPositionTask}
+            className={`flex h-11 items-center gap-2.5 px-5 text-[15.5px] font-bold ${
+              workspaceTask === 'daily_position' ? 'primary-action' : 'btn-secondary'
+            }`}
+          >
+            <CalendarDays className="h-5 w-5" strokeWidth={2.1} />
+            <span>الموقف اليومي</span>
+          </button>
+
+          <button
+            type="button"
+            role="tab"
+            aria-selected={workspaceTask === 'mobashara'}
+            onClick={handleOpenMobasharaTask}
+            className={`flex h-11 items-center gap-2.5 px-5 text-[15.5px] font-bold ${
+              workspaceTask === 'mobashara' ? 'primary-action' : 'btn-secondary'
+            }`}
+          >
+            <UserCheck className="h-5 w-5" strokeWidth={2.1} />
+            <span>المباشرات</span>
+          </button>
+
+          <button
+            type="button"
+            role="tab"
+            aria-selected={workspaceTask === 'dispatch'}
+            onClick={handleOpenDispatchTask}
+            className={`flex h-11 items-center gap-2.5 px-5 text-[15.5px] font-bold ${
+              workspaceTask === 'dispatch' ? 'primary-action' : 'btn-secondary'
+            }`}
+          >
+            <Truck className="h-5 w-5" strokeWidth={2.1} />
+            <span>الإيفادات</span>
+          </button>
+        </div>
+
+        <span className="text-[13.5px] font-medium text-ink-muted">
+          توقيت بغداد: {baghdadToday.weekdayName} ({baghdadToday.dateFormatted})
+        </span>
+      </div>
+
+      {workspaceTask === 'dispatch' ? (
+        <div className="flex w-full flex-col gap-6">
+          {/* Method Selector: 1. الإعداد بالحقول vs 2. الكتابة المباشرة */}
+          <div className="flex flex-wrap items-center gap-3">
+            <div
+              role="tablist"
+              aria-label="طريقت إعداد كتاب الإيفاد"
+              className="flex items-center gap-2 rounded-xl border border-line bg-surface p-1 shadow-xs"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={dispInputMode === 'fields'}
+                onClick={() => setDispInputMode('fields')}
+                className={`flex h-10 items-center gap-2 rounded-lg px-4 text-[14.5px] font-bold transition-all ${
+                  dispInputMode === 'fields'
+                    ? 'bg-accent text-on-primary shadow-sm'
+                    : 'text-ink-muted hover:text-ink'
+                }`}
+              >
+                <span>1. الإعداد بالحقول</span>
+              </button>
+
+              <button
+                type="button"
+                role="tab"
+                aria-selected={dispInputMode === 'natural'}
+                onClick={() => setDispInputMode('natural')}
+                className={`flex h-10 items-center gap-2 rounded-lg px-4 text-[14.5px] font-bold transition-all ${
+                  dispInputMode === 'natural'
+                    ? 'bg-accent text-on-primary shadow-sm'
+                    : 'text-ink-muted hover:text-ink'
+                }`}
+              >
+                <span>2. الكتابة المباشرة</span>
+              </button>
+            </div>
+          </div>
+
+          {dispInputMode === 'natural' ? (
+            <div className="grid grid-cols-1 gap-6 lg:grid-cols-12 lg:gap-8">
+              <section className="card-surface space-y-5 p-5 sm:p-7 lg:col-span-6">
+                <div className="flex items-center gap-3 border-b border-line pb-3.5">
+                  <span className="icon-badge flex h-10 w-10 items-center justify-center rounded-xl">
+                    <Sparkles className="h-5 w-5" strokeWidth={2.1} />
+                  </span>
+                  <div>
+                    <h2 className="text-[20px] font-bold text-rock">الكتابة المباشرة للإيفاد</h2>
+                    <p className="text-[13px] text-ink-muted">اكتب طلب الإيفاد بلغتك الطبيعية وسيقوم النظام باستخراج البيانات وفهمها تلقائياً</p>
+                  </div>
+                </div>
+
+                {dispNaturalNotice && (
+                  <div className="rounded-xl border border-accent/35 bg-accent-soft px-4 py-3 text-[14px] font-semibold text-accent">
+                    {dispNaturalNotice}
+                  </div>
+                )}
+
+                <div className="space-y-2">
+                  <label htmlFor="disp-natural-textarea" className="block text-[15px] font-bold text-rock">
+                    نص طلب الإيفاد:
+                  </label>
+                  <textarea
+                    id="disp-natural-textarea"
+                    rows={6}
+                    value={dispNaturalText}
+                    onChange={(e) => setDispNaturalText(e.target.value)}
+                    placeholder="مثال: إيفاد السيد فلان والسيد فلان إلى محافظة بابل لغرض المشاركة في محفل قرآني لمدة يومين..."
+                    className="w-full rounded-xl border border-line bg-canvas p-4 text-[15px] leading-relaxed text-ink focus:border-accent focus:outline-none"
+                  />
+                </div>
+
+                <div className="flex items-center gap-3 pt-2">
+                  <button
+                    type="button"
+                    onClick={handleParseNaturalDispatch}
+                    className="primary-action flex h-12 flex-1 items-center justify-center gap-2 px-6 text-[15.5px] font-bold"
+                  >
+                    <Sparkles className="h-5 w-5" />
+                    <span>فهم وتحويل الطلب إلى حقول ومعاينة</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDispInputMode('fields')}
+                    className="btn-secondary h-12 px-5 text-[15px] font-bold"
+                  >
+                    الانتقال للحقول
+                  </button>
+                </div>
+              </section>
+
+              {/* Directly-Editable Output Rectangle */}
+              <section
+                aria-label="نص كتاب الإيفاد"
+                className="card-surface flex flex-col overflow-hidden lg:col-span-6"
+              >
+                <div className="no-print flex items-center justify-between gap-3 border-b border-line bg-accent-soft px-6 py-4">
+                  <div className="flex items-center gap-3">
+                    <span className="icon-badge flex h-10 w-10 items-center justify-center rounded-xl">
+                      <FileText className="h-5 w-5" />
+                    </span>
+                    <h2 className="text-[18px] font-bold text-rock">معاينة كتاب الإيفاد النهائي</h2>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleCopy('dispatch', dispOutputText)}
+                    disabled={!dispOutputText.trim()}
+                    title="نسخ كتاب الإيفاد"
+                    className="btn-secondary flex h-10 w-10 items-center justify-center rounded-xl disabled:opacity-30"
+                  >
+                    {copiedTarget === 'dispatch' ? <Check className="h-5 w-5 text-accent" /> : <Copy className="h-5 w-5" />}
+                  </button>
+                </div>
+                <div className="p-4">
+                  <textarea
+                    id="dispatch-output-area-natural"
+                    dir="rtl"
+                    value={dispOutputText}
+                    onChange={(e) => setDispOutputText(e.target.value)}
+                    placeholder="سيظهر نص كتاب الإيفاد هنا بعد إدخال الطلب والتحويل..."
+                    className="min-h-[260px] max-h-[420px] w-full resize-y rounded-xl border border-line bg-canvas p-4 font-normal text-[15px] leading-relaxed text-ink focus:border-accent focus:outline-none"
+                  />
+                </div>
+              </section>
+            </div>
+          ) : (
+          <div className="grid grid-cols-1 gap-6 lg:grid-cols-12 lg:gap-8">
+            {/* الإيفادات Ordered Input Card */}
+            <section className="card-surface space-y-5 p-5 sm:p-7 lg:col-span-6">
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line pb-3.5">
+                <div className="flex items-center gap-3">
+                  <span className="icon-badge flex h-10 w-10 items-center justify-center rounded-xl">
+                    <Truck className="h-5 w-5" strokeWidth={2.1} />
+                  </span>
+                  <h2 className="text-[20px] font-bold text-rock">بيانات كتاب الإيفاد</h2>
+                </div>
+
+                {onOpenVehiclesManager && (
+                  <button
+                    type="button"
+                    onClick={onOpenVehiclesManager}
+                    className="btn-secondary flex h-9 items-center gap-1.5 rounded-xl px-3.5 text-[13px] font-bold"
+                  >
+                    <ExternalLink className="h-4 w-4" />
+                    <span>سجل عجلات القسم ({vehicles.length})</span>
+                  </button>
+                )}
+              </div>
+
+              {dispErrors.length > 0 && (
+                <div
+                  role="alert"
+                  className="space-y-1 rounded-xl border border-danger-ink/40 bg-danger-surface px-4 py-3 text-[14px] font-bold text-danger-ink"
+                >
+                  {dispErrors.map((errMsg, idx) => (
+                    <div key={idx}>• {errMsg}</div>
+                  ))}
+                </div>
+              )}
+
+              {(dispWarnings.length > 0 || liveDispatchResult.warnings.length > 0) && (
+                <div className="space-y-1 rounded-xl border border-warn-line bg-warn-surface px-4 py-3 text-[13.5px] font-semibold text-warn-ink">
+                  {(dispWarnings.length > 0 ? dispWarnings : liveDispatchResult.warnings).map(
+                    (w, i) => (
+                      <div key={i} className="flex items-center gap-2">
+                        <AlertTriangle className="h-4 w-4 shrink-0" />
+                        <span>{w}</span>
+                      </div>
+                    ),
+                  )}
+                </div>
+              )}
+
+              {/* 1. المحافظة (قائمة منسدلة بالمحافظات الرسمية + قضاء عين التمر مع البحث الفوري) */}
+              <div ref={govBoxRef} className="relative">
+                <div className="mb-1.5 flex items-center justify-between gap-2">
+                  <label
+                    htmlFor="dispatch-governorate"
+                    className="block text-[15px] font-bold text-rock"
+                  >
+                    1. المحافظة / القضاء <span className="text-danger-ink">*</span>
+                  </label>
+                  {govPreview && (
+                    <span className="text-[12.5px] font-semibold text-accent">
+                      سيُكتب في النص: «{govPreview}»
+                    </span>
+                  )}
+                </div>
+
+                <div className="relative flex items-center">
+                  <input
+                    id="dispatch-governorate"
+                    type="text"
+                    role="combobox"
+                    aria-expanded={govDropdownOpen}
+                    aria-controls="dispatch-governorate-listbox"
+                    aria-autocomplete="list"
+                    value={dispGovernorate}
+                    onFocus={() => {
+                      setGovDropdownOpen(true);
+                      setGovHighlightIdx(0);
+                    }}
+                    onChange={(e) => {
+                      setDispGovernorate(e.target.value);
+                      setGovDropdownOpen(true);
+                      setGovHighlightIdx(0);
+                      if (dispErrors.length > 0) setDispErrors([]);
+                    }}
+                    onKeyDown={handleGovKeyDown}
+                    placeholder="اختر من القائمة أو ابحث (مثل: بغداد، كربلاء، قضاء عين التمر)..."
+                    autoComplete="off"
+                    className="h-12 w-full rounded-xl border border-line bg-surface pr-4 pl-12 text-[15.5px] font-semibold text-ink focus:border-accent focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    aria-label="عرض قائمة المحافظات"
+                    onClick={() => {
+                      setGovDropdownOpen((o) => !o);
+                      setGovHighlightIdx(0);
+                    }}
+                    className="absolute left-2 flex h-9 w-9 items-center justify-center rounded-lg text-ink-muted hover:bg-surface-muted hover:text-ink"
+                  >
+                    <ChevronDown
+                      className={`h-5 w-5 transition-transform duration-150 ${
+                        govDropdownOpen ? 'rotate-180' : ''
+                      }`}
+                    />
+                  </button>
+                </div>
+
+                {govDropdownOpen && (
+                  <div
+                    id="dispatch-governorate-listbox"
+                    role="listbox"
+                    aria-label="قائمة محافظات العراق الرسمية وقضاء عين التمر"
+                    className="absolute right-0 left-0 z-30 mt-1.5 max-h-60 overflow-auto rounded-xl border border-line bg-surface py-1 shadow-xl"
+                  >
+                    {filteredDestinations.length === 0 ? (
+                      <div className="px-4 py-3 text-[13.5px] text-ink-muted">
+                        لا توجد محافظة مطابقة ضمن القائمة — يمكنك الاعتماد على النص المدخل مباشرةً.
+                      </div>
+                    ) : (
+                      filteredDestinations.map((item, idx) => {
+                        const isActive = idx === govHighlightIdx;
+                        const isSelected = dispGovernorate.trim() === item.label;
+                        return (
+                          <button
+                            key={item.label}
+                            type="button"
+                            role="option"
+                            aria-selected={isSelected}
+                            onMouseDown={(ev) => {
+                              ev.preventDefault();
+                              handleSelectGovernorate(item.label);
+                            }}
+                            onMouseEnter={() => setGovHighlightIdx(idx)}
+                            className={`flex w-full items-center justify-between gap-2 px-4 py-2.5 text-right text-[14.5px] transition-colors ${
+                              isActive
+                                ? 'bg-accent-soft font-bold text-rock'
+                                : isSelected
+                                  ? 'bg-surface-muted font-bold text-accent'
+                                  : 'text-ink hover:bg-accent-soft/60'
+                            }`}
+                          >
+                            <span>{item.label}</span>
+                            {item.label === 'قضاء عين التمر' && (
+                              <span className="text-[12px] font-semibold text-accent">
+                                قضاء
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {/* 2. تاريخ الإيفاد + 3. عدد أيام الإيفاد (قائمة منسدلة 1 إلى 100) */}
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-12 sm:items-start">
+                <div className="sm:col-span-7">
+                  <ClearDatePicker
+                    label="2. تاريخ الإيفاد"
+                    required
+                    showQuickSelect={false}
+                    value={dispDateIso}
+                    onChange={(iso) => {
+                      setDispDateIso(iso);
+                      if (dispErrors.length > 0) setDispErrors([]);
+                    }}
+                    baghdadToday={baghdadToday}
+                    dateInputId="dispatch-date-input"
+                  />
+                </div>
+
+                <div className="sm:col-span-5">
+                  <label
+                    htmlFor="dispatch-duration"
+                    className="mb-1.5 block text-[15px] font-bold text-rock"
+                  >
+                    3. عدد أيام الإيفاد <span className="text-danger-ink">*</span>
+                  </label>
+                  <select
+                    id="dispatch-duration"
+                    value={dispDurationInput}
+                    onChange={(e) => {
+                      setDispDurationInput(e.target.value);
+                      if (dispErrors.length > 0) setDispErrors([]);
+                    }}
+                    className="h-12 w-full rounded-xl border border-line bg-surface px-4 text-[15.5px] font-bold text-ink focus:border-accent focus:outline-none"
+                  >
+                    {DISPATCH_DURATION_OPTIONS.map((num) => (
+                      <option key={num} value={String(num)}>
+                        {num === 1
+                          ? '1 (يوم واحد)'
+                          : num === 2
+                            ? '2 (يومان)'
+                            : num <= 10
+                              ? `${num} (أيام)`
+                              : `${num} (يوماً)`}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              {/* Live Return Date Calculation Box for User Review */}
+              {dispDatePreview && (
+                <div
+                  id="dispatch-return-review"
+                  className="rounded-xl border border-accent/30 bg-accent-soft px-4 py-3 text-[13.5px] leading-relaxed"
+                >
+                  <div className="font-bold text-rock">
+                    {dispDatePreview.sameDayReturn ? (
+                      <>
+                        العودة في اليوم نفسه: يوم ({dispDatePreview.departure.weekdayName}) الموافق (
+                        {dispDatePreview.departure.dateFormatted})
+                      </>
+                    ) : (
+                      <>
+                        تاريخ العودة المحسوب تلقائياً: يوم ({dispDatePreview.returnDate.weekdayName}
+                        ) الموافق ({dispDatePreview.returnDate.dateFormatted})
+                      </>
+                    )}
+                  </div>
+                  <div className="mt-0.5 text-ink-muted">
+                    العبارة المعتمدة: «{dispDatePreview.requiredWording}»
+                  </div>
+                </div>
+              )}
+
+              {/* 4. الغرض من الإيفاد */}
+              <div>
+                <label
+                  htmlFor="dispatch-purpose"
+                  className="mb-1.5 block text-[15px] font-bold text-rock"
+                >
+                  4. الغرض من الإيفاد <span className="text-danger-ink">*</span>
+                </label>
+                <input
+                  id="dispatch-purpose"
+                  type="text"
+                  value={dispPurpose}
+                  onChange={(e) => {
+                    setDispPurpose(e.target.value);
+                    if (dispErrors.length > 0) setDispErrors([]);
+                  }}
+                  placeholder="مثال: إقامة محفل قرآني / متابعة شؤون الفرع..."
+                  className="h-12 w-full rounded-xl border border-line bg-surface px-4 text-[15.5px] font-semibold text-ink focus:border-accent focus:outline-none"
+                />
+              </div>
+
+              {/* 5. المكلفون بالإيفاد */}
+              <div className="space-y-3 rounded-xl border border-line bg-canvas/70 p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[15px] font-bold text-rock">
+                    5. المكلفون بالإيفاد <span className="text-danger-ink">*</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleAddDelegateRow}
+                    className="btn-secondary flex h-9 items-center gap-1.5 rounded-xl px-3.5 text-[13.5px] font-bold"
+                  >
+                    <Plus className="h-4 w-4" />
+                    <span>إضافة مكلف آخر</span>
+                  </button>
+                </div>
+
+                <div className="space-y-3">
+                  {dispDelegates.map((del, idx) => (
+                    <div
+                      key={del.id}
+                      data-testid={`dispatch-delegate-row-${idx}`}
+                      className="grid grid-cols-1 gap-2.5 rounded-xl border border-line bg-surface p-3 sm:grid-cols-12 sm:items-center"
+                    >
+                      <div className="flex items-center gap-2 sm:col-span-4">
+                        <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-accent-soft font-mono text-[13px] font-bold text-accent">
+                          {idx + 1}
+                        </span>
+                        <select
+                          aria-label={`صفة المكلف رقم ${idx + 1}`}
+                          value={del.role}
+                          onChange={(e) =>
+                            handleUpdateDelegateRole(
+                              del.id,
+                              e.target.value as DispatchDelegateRole,
+                            )
+                          }
+                          className="h-11 w-full rounded-xl border border-line bg-canvas px-3 text-[14.5px] font-bold text-ink focus:border-accent focus:outline-none"
+                        >
+                          {DISPATCH_DELEGATE_ROLES.map((roleOpt) => (
+                            <option key={roleOpt} value={roleOpt}>
+                              {roleOpt}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div className="sm:col-span-7">
+                        <StaffSearchInput
+                          staffEntries={staffEntries}
+                          mode="single"
+                          inputId={`dispatch-delegate-staff-${idx}`}
+                          ariaLabel={`اختيار المنتسب رقم ${idx + 1}`}
+                          placeholder="ابحث بالاسم أو الرقم الوظيفي..."
+                          value={del.staff}
+                          onChangeSingle={(picked) =>
+                            handleUpdateDelegateStaff(del.id, picked)
+                          }
+                        />
+                      </div>
+
+                      <div className="flex justify-end sm:col-span-1">
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveDelegateRow(del.id)}
+                          disabled={dispDelegates.length <= 1}
+                          title="حذف هذا المكلف"
+                          aria-label={`حذف المكلف رقم ${idx + 1}`}
+                          className="btn-secondary flex h-10 w-10 items-center justify-center rounded-xl text-danger-ink disabled:cursor-not-allowed disabled:opacity-35"
+                        >
+                          <X className="h-4 w-4" />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {/* 6. بيانات العجلة (حقل رقم العجلة وحقل نوعها متاحان دائماً) */}
+              <div
+                id="dispatch-vehicle-section"
+                className="space-y-3 rounded-xl border border-accent/35 bg-accent-soft/45 p-4"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="flex items-center gap-2 text-[15px] font-bold text-rock">
+                    <Truck className="h-4 w-4 text-accent" />
+                    <span>
+                      6. بيانات العجلة{' '}
+                      <span className="text-[12.5px] font-medium text-ink-muted">
+                        {hasDriverDelegate ? '(مطلوبة للسائق)' : '(اختيارية — عند استخدام عجلة)'}
+                      </span>
+                    </span>
+                  </span>
+                  {onOpenVehiclesManager && (
+                    <button
+                      type="button"
+                      onClick={onOpenVehiclesManager}
+                      className="text-[12.5px] font-bold text-accent underline-offset-2 hover:underline"
+                    >
+                      إدارة عجلات القسم
+                    </button>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div className="relative">
+                    <label
+                      htmlFor="dispatch-vehicle-plate"
+                      className="mb-1.5 block text-[14px] font-bold text-rock"
+                    >
+                      رقم العجلة {hasDriverDelegate && <span className="text-danger-ink">*</span>}
+                    </label>
+                    <input
+                      id="dispatch-vehicle-plate"
+                      type="text"
+                      value={dispVehiclePlate}
+                      onFocus={() => setPlateFocused(true)}
+                      onBlur={() => {
+                        window.setTimeout(() => setPlateFocused(false), 140);
+                      }}
+                      onChange={(e) => handleVehiclePlateChange(e.target.value)}
+                      placeholder="اكتب رقم العجلة..."
+                      autoComplete="off"
+                      className="h-11 w-full rounded-xl border border-line bg-surface px-3.5 text-[15px] font-semibold text-ink focus:border-accent focus:outline-none"
+                    />
+
+                    {plateFocused &&
+                      plateTrimmed.length > 0 &&
+                      !matchedRegisteredVehicle &&
+                      plateSuggestions.length > 0 && (
+                        <div className="absolute right-0 left-0 z-20 mt-1 max-h-44 overflow-auto rounded-xl border border-line bg-surface shadow-lg">
+                          {plateSuggestions.map((veh) => (
+                            <button
+                              key={veh.id}
+                              type="button"
+                              onMouseDown={(ev) => {
+                                ev.preventDefault();
+                                handleSelectRegisteredVehicle(veh);
+                              }}
+                              className="flex w-full items-center justify-between gap-2 px-3.5 py-2 text-right text-[13.5px] hover:bg-accent-soft"
+                            >
+                              <span className="font-bold text-rock">
+                                {veh.plateNumber}
+                              </span>
+                              <span className="text-ink-muted">
+                                {veh.vehicleType}
+                              </span>
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="dispatch-vehicle-type"
+                      className="mb-1.5 block text-[14px] font-bold text-rock"
+                    >
+                      نوع العجلة {hasDriverDelegate && <span className="text-danger-ink">*</span>}
+                    </label>
+                    <input
+                      id="dispatch-vehicle-type"
+                      type="text"
+                      value={dispVehicleType}
+                      onChange={(e) => {
+                        setDispVehicleType(e.target.value);
+                        if (dispErrors.length > 0) setDispErrors([]);
+                      }}
+                      placeholder={
+                        isUnregisteredPlate
+                          ? 'أدخل نوع العجلة يدوياً لهذا الإيفاد...'
+                          : 'يُعبأ تلقائياً إذا كانت العجلة مسجلة...'
+                      }
+                      className="h-11 w-full rounded-xl border border-line bg-surface px-3.5 text-[15px] font-semibold text-ink focus:border-accent focus:outline-none"
+                    />
+                  </div>
+                </div>
+
+                {matchedRegisteredVehicle && (
+                  <div
+                    id="dispatch-vehicle-status"
+                    className="flex items-center gap-2 rounded-lg border border-accent/35 bg-surface px-3 py-2 text-[13px] font-bold text-accent"
+                  >
+                    <CheckCircle2 className="h-4 w-4 shrink-0" />
+                    <span>
+                      تم التعرف على العجلة من سجل القسم: النوع ({matchedRegisteredVehicle.vehicleType})
+                    </span>
+                  </div>
+                )}
+
+                {isUnregisteredPlate && (
+                  <div
+                    id="dispatch-vehicle-status"
+                    role="status"
+                    className="flex items-start gap-2 rounded-lg border border-warn-line bg-warn-surface px-3 py-2 text-[13px] font-semibold text-warn-ink"
+                  >
+                    <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                    <span>
+                      رقم العجلة غير مسجل في قاعدة بيانات القسم — يمكنك إدخال نوع العجلة يدوياً لهذا الإيفاد فقط دون إضافتها إلى قاعدة البيانات.
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              {/* Live Full Preview BEFORE confirmation */}
+              {liveDispatchResult.valid && (
+                <div className="rounded-xl border border-line bg-canvas p-4">
+                  <div className="mb-2 flex items-center gap-2 text-[14px] font-bold text-rock">
+                    <Eye className="h-4 w-4 text-accent" />
+                    <span>معاينة الكتاب قبل الإنشاء والاعتماد</span>
+                  </div>
+                  <div
+                    id="dispatch-live-preview"
+                    dir="rtl"
+                    className="whitespace-pre-wrap text-[14.5px] leading-[1.85] text-ink"
+                  >
+                    {liveDispatchResult.letterText}
+                  </div>
+                </div>
+              )}
+
+              <div className="flex items-center gap-3 pt-1">
+                <button
+                  type="button"
+                  onClick={handleConfirmDispatchLetter}
+                  className="btn-execute-3d flex h-12 flex-1 items-center justify-center gap-2.5 px-6 text-[17px] font-bold"
+                >
+                  <CheckCircle2 className="h-6 w-6" strokeWidth={2.2} />
+                  <span>إنشاء كتاب الإيفاد</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleClearDispatch}
+                  title="مسح حقول الإيفاد"
+                  aria-label="مسح حقول الإيفاد"
+                  className="clear-btn-3d flex h-12 items-center justify-center gap-2 px-5 text-[15.5px] font-bold"
+                >
+                  <Trash2 className="h-5 w-5" />
+                  <span>مسح</span>
+                </button>
+              </div>
+            </section>
+
+            {/* الإيفادات Directly-Editable Output Rectangle */}
+            <section
+              aria-label="نص كتاب الإيفاد"
+              className="card-surface flex flex-col overflow-hidden lg:col-span-6"
+            >
+              <div className="no-print flex items-center justify-between gap-3 border-b border-line bg-accent-soft px-6 py-4 sm:px-8">
+                <div className="flex items-center gap-3.5">
+                  <span className="icon-badge flex h-11 w-11 items-center justify-center rounded-xl">
+                    <FileText className="h-6 w-6" strokeWidth={2.05} />
+                  </span>
+                  <h2 className="text-[20px] font-bold text-rock sm:text-[22px]">
+                    نص كتاب الإيفاد
+                  </h2>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => handleCopy('dispatch', dispOutputText)}
+                  disabled={!dispOutputText.trim()}
+                  title="نسخ كتاب الإيفاد"
+                  aria-label="نسخ كتاب الإيفاد"
+                  className="icon-btn-tactile flex h-11 w-11 items-center justify-center rounded-xl disabled:cursor-not-allowed disabled:opacity-30"
+                >
+                  {copiedTarget === 'dispatch' ? (
+                    <Check className="h-5 w-5 text-accent" strokeWidth={2.4} />
+                  ) : (
+                    <Copy className="h-5 w-5" strokeWidth={1.95} />
+                  )}
+                </button>
+              </div>
+
+              <div className="p-4 sm:p-5">
+                <textarea
+                  id="dispatch-output-area"
+                  dir="rtl"
+                  value={dispOutputText}
+                  onChange={(e) => setDispOutputText(e.target.value)}
+                  placeholder="أكمل بيانات الإيفاد، راجع تاريخ العودة والمعاينة ثم اضغط «إنشاء كتاب الإيفاد» ليظهر النص النهائي هنا جاهزاً للتعديل والنسخ..."
+                  aria-label="نص كتاب الإيفاد النهائي"
+                  className="min-h-[260px] max-h-[420px] w-full resize-y rounded-xl border border-line bg-canvas p-4 font-normal text-[15px] leading-relaxed text-ink focus:border-accent focus:outline-none"
+                />
+              </div>
+            </section>
+          </div>
+          )}
+        </div>
+      ) : workspaceTask === 'mobashara' ? (
+        <div className="flex w-full flex-col gap-6">
+          <div className="grid grid-cols-1 gap-6 lg:grid-cols-2 lg:gap-8">
+            {/* المباشرات Clean Input Card */}
+            <section className="card-surface space-y-5 p-5 sm:p-7">
+              <div className="flex items-center gap-3 border-b border-line pb-3.5">
+                <span className="icon-badge flex h-10 w-10 items-center justify-center rounded-xl">
+                  <UserCheck className="h-5 w-5" strokeWidth={2.1} />
+                </span>
+                <h2 className="text-[20px] font-bold text-rock">بيانات المباشرة</h2>
+              </div>
+
+              {mobError && (
+                <div
+                  role="alert"
+                  className="rounded-xl border border-danger-ink/40 bg-danger-surface px-4 py-3 text-[14.5px] font-bold text-danger-ink"
+                >
+                  {mobError}
+                </div>
+              )}
+
+              {mobWarning && (
+                <div className="flex items-center gap-2 rounded-xl border border-warn-line bg-warn-surface px-4 py-3 text-[14px] font-semibold text-warn-ink">
+                  <AlertTriangle className="h-4 w-4 shrink-0" />
+                  <span>{mobWarning}</span>
+                </div>
+              )}
+
+              {/* Row 1: رقم الكتاب وجنبه تاريخ الكتاب */}
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-12 sm:items-end">
+                <div className="sm:col-span-5">
+                  <label
+                    htmlFor="mobashara-letter-number"
+                    className="mb-1.5 block text-[15px] font-bold text-rock"
+                  >
+                    رقم الكتاب <span className="text-danger-ink">*</span>
+                  </label>
+                  <input
+                    id="mobashara-letter-number"
+                    type="text"
+                    value={mobLetterNumber}
+                    onChange={(e) => {
+                      setMobLetterNumber(e.target.value);
+                      if (mobError) setMobError('');
+                    }}
+                    placeholder="مثال: 1234"
+                    className="h-12 w-full rounded-xl border border-line bg-surface px-4 text-[16px] font-semibold text-ink focus:border-accent focus:outline-none"
+                  />
+                </div>
+
+                <div className="sm:col-span-7">
+                  <ClearDatePicker
+                    label="تاريخ الكتاب"
+                    required
+                    showQuickSelect={false}
+                    value={mobLetterDate}
+                    onChange={(iso) => {
+                      setMobLetterDate(iso);
+                      if (mobError) setMobError('');
+                    }}
+                    baghdadToday={baghdadToday}
+                    dateInputId="mobashara-letter-date"
+                  />
+                </div>
+              </div>
+
+              {/* Row 2: تحته مستطيل اسم المنتسب */}
+              <div>
+                <label
+                  htmlFor="mobashara-staff-search"
+                  className="mb-1.5 block text-[15px] font-bold text-rock"
+                >
+                  اسم المنتسب <span className="text-danger-ink">*</span>
+                </label>
+                <StaffSearchInput
+                  staffEntries={staffEntries}
+                  mode="single"
+                  inputId="mobashara-staff-search"
+                  ariaLabel="البحث الفوري عن اسم المنتسب لكتاب المباشرة"
+                  placeholder="ابدأ بكتابة اسم المنتسب أو رقمه الوظيفي..."
+                  value={mobStaff}
+                  onChangeSingle={(picked) => {
+                    setMobStaff(picked);
+                    if (mobError) setMobError('');
+                  }}
+                />
+              </div>
+
+              {/* Row 3: تحته تاريخ المباشرة وجنبه وقت المباشرة */}
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-12 sm:items-end">
+                <div className="sm:col-span-7">
+                  <ClearDatePicker
+                    label="تاريخ المباشرة"
+                    required
+                    showQuickSelect={false}
+                    value={mobResumptionDate}
+                    onChange={(iso) => {
+                      setMobResumptionDate(iso);
+                      if (mobError) setMobError('');
+                    }}
+                    baghdadToday={baghdadToday}
+                    dateInputId="mobashara-resumption-date"
+                  />
+                </div>
+
+                <div className="sm:col-span-5">
+                  <label
+                    htmlFor="mobashara-time"
+                    className="mb-1.5 block text-[15px] font-bold text-rock"
+                  >
+                    وقت المباشرة <span className="text-danger-ink">*</span>
+                  </label>
+                  <select
+                    id="mobashara-time"
+                    value={mobResumptionTime}
+                    onChange={(e) =>
+                      setMobResumptionTime(e.target.value === 'ب.ظ' ? 'ب.ظ' : 'ق.ظ')
+                    }
+                    className="h-12 w-full rounded-xl border border-line bg-surface px-4 text-[16px] font-bold text-ink focus:border-accent focus:outline-none"
+                  >
+                    <option value="ق.ظ">ق.ظ</option>
+                    <option value="ب.ظ">ب.ظ</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-3 pt-2">
+                <button
+                  type="button"
+                  onClick={handleGenerateMobashara}
+                  className="btn-execute-3d flex h-12 flex-1 items-center justify-center gap-2.5 px-6 text-[17px] font-bold"
+                >
+                  <CheckCircle2 className="h-6 w-6" strokeWidth={2.2} />
+                  <span>إنشاء كتاب المباشرة</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleClearMobashara}
+                  title="مسح حقول المباشرة"
+                  aria-label="مسح حقول المباشرة"
+                  className="clear-btn-3d flex h-12 items-center justify-center gap-2 px-5 text-[15.5px] font-bold"
+                >
+                  <Trash2 className="h-5 w-5" />
+                  <span>مسح</span>
+                </button>
+              </div>
+            </section>
+
+            {/* المباشرات Directly-Editable Output Rectangle */}
+            <section
+              aria-label="نص كتاب المباشرة"
+              className="rect-surface-3d rect-frame-corrected flex min-h-[380px] flex-col overflow-hidden"
+            >
+              <div className="no-print flex items-center justify-between gap-3 border-b border-line bg-accent-soft px-6 py-4 sm:px-8">
+                <div className="flex items-center gap-3.5">
+                  <span className="icon-badge flex h-11 w-11 items-center justify-center rounded-xl">
+                    <FileText className="h-6 w-6" strokeWidth={2.05} />
+                  </span>
+                  <h2 className="text-[21px] font-bold text-rock sm:text-[23px]">
+                    نص كتاب المباشرة
+                  </h2>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => handleCopy('mobashara', mobOutputText)}
+                  disabled={!mobOutputText.trim()}
+                  title="نسخ كتاب المباشرة"
+                  aria-label="نسخ كتاب المباشرة"
+                  className="icon-btn-tactile flex h-12 w-12 items-center justify-center rounded-xl disabled:cursor-not-allowed disabled:opacity-30"
+                >
+                  {copiedTarget === 'mobashara' ? (
+                    <Check className="h-6 w-6 text-accent" strokeWidth={2.4} />
+                  ) : (
+                    <Copy className="h-6 w-6" strokeWidth={1.95} />
+                  )}
+                </button>
+              </div>
+
+              <textarea
+                id="mobashara-output-area"
+                dir="rtl"
+                value={mobOutputText}
+                onChange={(e) => setMobOutputText(e.target.value)}
+                placeholder="أكمل البيانات ثم اضغط «إنشاء كتاب المباشرة» ليظهر النص النهائي هنا جاهزاً للتعديل والنسخ..."
+                aria-label="نص كتاب المباشرة النهائي"
+                className={`min-h-[300px] flex-1 resize-y bg-transparent text-ink placeholder:text-ink-muted/55 focus:outline-none ${MAIN_TEXT_METRICS}`}
+              />
+            </section>
+          </div>
+        </div>
+      ) : workspaceTask === 'daily_position' ? (
+        <div className="flex w-full flex-col gap-6">
+          {/* Clear Date selector & Generate button */}
+          <section className="card-surface p-5 sm:p-6">
+            <div className="flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
+              <div className="flex-1">
+                <ClearDatePicker
+                  label="اختر التاريخ (توقيت بغداد)"
+                  value={selectedPositionIso}
+                  onChange={setSelectedPositionIso}
+                  baghdadToday={baghdadToday}
+                  selectId="daily-position-date-select"
+                  dateInputId="daily-position-custom-date"
+                />
+              </div>
+
+              <button
+                type="button"
+                onClick={handleGenerateDailyPosition}
+                className="btn-execute-3d flex h-12 shrink-0 items-center justify-center gap-2.5 px-7 text-[17px] font-bold"
+              >
+                <ClipboardCheck className="h-6 w-6" strokeWidth={2.2} />
+                <span>إنشاء الموقف</span>
+              </button>
+            </div>
+          </section>
+
+          {/* Two Independent Directly-Editable Rectangles (Never Merged) */}
+          <div className="grid grid-cols-1 gap-5 lg:grid-cols-2 lg:gap-8">
+            {/* 1. موقف السادة المسؤولين */}
+            <section
+              aria-label="موقف السادة المسؤولين"
+              className="rect-surface-3d rect-frame-original flex min-h-[270px] flex-col overflow-hidden"
+            >
+              <div className="no-print flex items-center justify-between gap-3 border-b border-line bg-accent-soft px-6 py-4 sm:px-8">
+                <div className="flex items-center gap-3.5">
+                  <span className="icon-badge flex h-11 w-11 items-center justify-center rounded-xl">
+                    <ClipboardCheck className="h-6 w-6" strokeWidth={2} />
+                  </span>
+                  <h2 className="text-[20px] font-bold text-rock sm:text-[22px]">
+                    1. موقف السادة المسؤولين
+                  </h2>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => handleCopy('posManagers', managersPositionText)}
+                  disabled={!managersPositionText.trim()}
+                  title="نسخ موقف السادة المسؤولين"
+                  aria-label="نسخ موقف السادة المسؤولين"
+                  className="icon-btn-tactile flex h-12 w-12 items-center justify-center rounded-xl disabled:cursor-not-allowed disabled:opacity-30"
+                >
+                  {copiedTarget === 'posManagers' ? (
+                    <Check className="h-6 w-6 text-accent" strokeWidth={2.4} />
+                  ) : (
+                    <Copy className="h-6 w-6" strokeWidth={1.95} />
+                  )}
+                </button>
+              </div>
+
+              <textarea
+                id="managers-position-area"
+                dir="rtl"
+                value={managersPositionText}
+                onChange={(e) => setManagersPositionText(e.target.value)}
+                placeholder="اضغط «إنشاء الموقف» لتوليد نص موقف السادة المسؤولين..."
+                aria-label="نص موقف السادة المسؤولين"
+                className={`min-h-[190px] flex-1 resize-y bg-transparent text-ink placeholder:text-ink-muted/55 focus:outline-none ${MAIN_TEXT_METRICS}`}
+              />
+            </section>
+
+            {/* 2. موقف المنتسبين */}
+            <section
+              aria-label="موقف المنتسبين"
+              className="rect-surface-3d rect-frame-corrected flex min-h-[270px] flex-col overflow-hidden"
+            >
+              <div className="no-print flex items-center justify-between gap-3 border-b border-line bg-warn-surface px-6 py-4 sm:px-8">
+                <div className="flex items-center gap-3.5">
+                  <span className="icon-badge-ac2 flex h-11 w-11 items-center justify-center rounded-xl">
+                    <Users className="h-6 w-6" strokeWidth={2} />
+                  </span>
+                  <h2 className="text-[20px] font-bold text-bronze sm:text-[22px]">
+                    2. موقف المنتسبين
+                  </h2>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => handleCopy('posStaff', staffPositionText)}
+                  disabled={!staffPositionText.trim()}
+                  title="نسخ موقف المنتسبين"
+                  aria-label="نسخ موقف المنتسبين"
+                  className="icon-btn-tactile flex h-12 w-12 items-center justify-center rounded-xl disabled:cursor-not-allowed disabled:opacity-30"
+                >
+                  {copiedTarget === 'posStaff' ? (
+                    <Check className="h-6 w-6 text-bronze" strokeWidth={2.4} />
+                  ) : (
+                    <Copy className="h-6 w-6" strokeWidth={1.95} />
+                  )}
+                </button>
+              </div>
+
+              <textarea
+                id="staff-position-area"
+                dir="rtl"
+                value={staffPositionText}
+                onChange={(e) => setStaffPositionText(e.target.value)}
+                placeholder="اضغط «إنشاء الموقف» لتوليد نص موقف المنتسبين..."
+                aria-label="نص موقف المنتسبين"
+                className={`min-h-[190px] flex-1 resize-y bg-transparent text-ink placeholder:text-ink-muted/55 focus:outline-none ${MAIN_TEXT_METRICS}`}
+              />
+            </section>
+          </div>
+        </div>
+      ) : (
+        <>
+          {error && (
+            <div
+              role="alert"
+              className="no-print rounded-2xl border-2 border-danger-ink/35 bg-danger-surface px-6 py-3.5 text-[16.5px] font-semibold leading-relaxed text-danger-ink"
+            >
+              {error}
+            </div>
+          )}
+
+          {/* Main grid */}
+          <div className="grid grid-cols-1 gap-5 lg:grid-cols-2 lg:gap-x-8 lg:gap-y-5">
+            {/* Right Rectangle: النص قبل التصحيح */}
+            <section
+              aria-label="النص قبل التصحيح"
+              className="rect-surface-3d rect-frame-original flex min-h-[310px] flex-col overflow-hidden lg:col-start-1 lg:row-start-1 lg:min-h-[450px]"
+            >
+              <div className="no-print flex items-center justify-between gap-3 border-b border-line bg-surface-muted/45 px-6 py-4 sm:px-8">
+                <div className="flex items-center gap-3.5">
+                  <span className="icon-badge flex h-11 w-11 items-center justify-center rounded-xl">
+                    <FileText className="h-6 w-6" strokeWidth={2} />
+                  </span>
+                  <h2 className="text-[22px] font-bold text-rock sm:text-[24px]">
+                    النص قبل التصحيح
+                  </h2>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => handleCopy('original', originalText)}
+                  disabled={!originalText.trim()}
+                  title="نسخ"
+                  aria-label="نسخ النص قبل التصحيح"
+                  className="icon-btn-tactile flex h-12 w-12 items-center justify-center rounded-xl disabled:cursor-not-allowed disabled:opacity-30"
+                >
+                  {copiedTarget === 'original' ? (
+                    <Check className="h-6 w-6 text-accent" strokeWidth={2.4} />
+                  ) : (
+                    <Copy className="h-6 w-6" strokeWidth={1.95} />
+                  )}
+                </button>
+              </div>
+
+              <div className="relative grid flex-1">
+                <div
+                  aria-hidden="true"
+                  className={`invisible min-h-[225px] lg:min-h-[355px] [grid-area:1/1] ${MAIN_TEXT_METRICS}`}
+                >
+                  {(originalText || ' ') + '\n'}
+                </div>
+                <textarea
+                  id="original-text-area"
+                  dir="rtl"
+                  value={originalText}
+                  onChange={(e) => onOriginalChange(e.target.value)}
+                  onKeyDown={handleOriginalKeyDown}
+                  placeholder="اكتب أو الصق النص هنا..."
+                  aria-label="النص قبل التصحيح"
+                  className={`absolute inset-0 h-full resize-none overflow-y-auto bg-transparent text-ink placeholder:text-ink-muted/55 focus:outline-none [grid-area:1/1] ${MAIN_TEXT_METRICS}`}
+                />
+              </div>
+            </section>
+
+            {/* Action pair directly beneath النص قبل التصحيح */}
+            <div className="no-print flex items-center gap-4 lg:col-start-1 lg:row-start-2">
+              <button
+                type="button"
+                onClick={handleExecute}
+                disabled={loading || !originalText.trim()}
+                aria-label="تنفيذ"
+                className="btn-execute-3d group flex h-[60px] flex-1 items-center justify-center gap-3 px-8 text-[19px] font-bold disabled:cursor-not-allowed disabled:opacity-45 sm:text-[20px]"
+              >
+                {loading ? (
+                  <Loader2 className="h-6 w-6 animate-spin" strokeWidth={2.3} />
+                ) : (
+                  <Send
+                    className="h-6 w-6 rotate-180 transition-transform duration-150 group-hover:-translate-x-1"
+                    strokeWidth={2.2}
+                  />
+                )}
+                <span>
+                  {loading
+                    ? 'جارٍ التنفيذ...'
+                    : processingMode === 'manual'
+                      ? 'تجهيز برومبت النسخ اليدوي'
+                      : 'تنفيذ'}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleClear}
+                title="حذف ومسح المستطيلات"
+                aria-label="مسح المستطيلات الثلاثة"
+                className={`clear-btn-3d group flex h-[60px] w-[60px] shrink-0 items-center justify-center sm:w-auto sm:gap-2.5 sm:px-6 ${
+                  hasAnyContent ? 'text-ink' : 'text-ink-muted'
+                }`}
+              >
+                <Trash2
+                  className="h-6 w-6 transition-transform duration-150 group-hover:scale-110 group-hover:-rotate-6"
+                  strokeWidth={2}
+                />
+                <span className="hidden text-[18px] font-bold sm:inline">مسح</span>
+              </button>
+            </div>
+
+            {/* Left Rectangle: النص المصحح */}
+            <section
+              aria-label="النص المصحح"
+              className="rect-surface-3d rect-frame-corrected flex min-h-[310px] flex-col overflow-hidden lg:col-start-2 lg:row-start-1 lg:min-h-[450px]"
+            >
+              <div className="no-print flex items-center justify-between gap-3 border-b border-line bg-accent-soft px-6 py-4 sm:px-8">
+                <div className="flex items-center gap-3.5">
+                  <span className="icon-badge flex h-11 w-11 items-center justify-center rounded-xl">
+                    <CheckCircle2 className="h-6 w-6" strokeWidth={2.05} />
+                  </span>
+                  <h2 className="text-[22px] font-bold text-rock sm:text-[24px]">
+                    النص المصحح
+                  </h2>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => handleCopy('corrected', correctedText)}
+                  disabled={!correctedText.trim()}
+                  title="نسخ"
+                  aria-label="نسخ النص المصحح"
+                  className="icon-btn-tactile flex h-12 w-12 items-center justify-center rounded-xl disabled:cursor-not-allowed disabled:opacity-30"
+                >
+                  {copiedTarget === 'corrected' ? (
+                    <Check className="h-6 w-6 text-accent" strokeWidth={2.4} />
+                  ) : (
+                    <Copy className="h-6 w-6" strokeWidth={1.95} />
+                  )}
+                </button>
+              </div>
+
+              <div className="relative grid flex-1">
+                <div
+                  aria-hidden="true"
+                  className={`invisible min-h-[225px] lg:min-h-[355px] [grid-area:1/1] ${MAIN_TEXT_METRICS}`}
+                >
+                  {(correctedText || ' ') + '\n'}
+                </div>
+                <textarea
+                  id="corrected-text-area"
+                  dir="rtl"
+                  value={correctedText}
+                  onChange={(e) => onCorrectedChange(e.target.value)}
+                  placeholder="النص المصحح..."
+                  aria-label="النص المصحح"
+                  className={`absolute inset-0 h-full resize-none overflow-y-auto bg-transparent text-ink placeholder:text-ink-muted/55 focus:outline-none [grid-area:1/1] ${MAIN_TEXT_METRICS}`}
+                />
+              </div>
+            </section>
+          </div>
+
+          {/* Optional manual mode helper panel */}
+          {processingMode === 'manual' && manualPromptText && (
+            <section className="card-surface space-y-4 p-5 sm:p-6">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-[17px] font-bold text-rock">وضع النسخ اليدوي</h3>
+                <button
+                  type="button"
+                  onClick={() => handleCopy('prompt', manualPromptText)}
+                  className="btn-secondary flex h-10 items-center gap-2 px-4 text-[14px] font-semibold"
+                >
+                  {copiedTarget === 'prompt' ? <Check className="h-5 w-5" /> : <Copy className="h-5 w-5" />}
+                  <span>{copiedTarget === 'prompt' ? 'تم النسخ' : 'نسخ البرومبت'}</span>
+                </button>
+              </div>
+              <textarea
+                readOnly
+                value={manualPromptText}
+                rows={5}
+                className="w-full rounded-xl border border-line bg-surface-muted/40 p-3.5 text-[14px] text-ink"
+              />
+              <textarea
+                value={manualPasteText}
+                onChange={(e) => setManualPasteText(e.target.value)}
+                rows={4}
+                placeholder="الصق الجواب هنا ثم اضغط تطبيق في المستطيلات..."
+                className="w-full rounded-xl border border-line bg-surface p-3.5 text-[15px] text-ink"
+              />
+              <button
+                type="button"
+                onClick={handleApplyManualPaste}
+                disabled={!manualPasteText.trim()}
+                className="primary-action h-11 px-6 text-[15px] font-bold disabled:opacity-50"
+              >
+                تطبيق الجواب في المستطيلات
+              </button>
+            </section>
+          )}
+
+          {/* Row 2: Shorter full-width summary rectangle */}
+          <section
+            aria-label="المختصر"
+            className="rect-surface-3d rect-frame-summary flex min-h-[145px] w-full flex-col overflow-hidden sm:min-h-[165px]"
+          >
+            <div className="no-print flex items-center justify-between gap-3 border-b border-line bg-warn-surface px-6 py-4 sm:px-8">
+              <div className="flex items-center gap-3.5">
+                <span className="icon-badge-ac2 flex h-11 w-11 items-center justify-center rounded-xl">
+                  <AlignRight className="h-6 w-6" strokeWidth={2.2} />
+                </span>
+                <h2 className="text-[22px] font-bold text-bronze sm:text-[24px]">
+                  المختصر
+                </h2>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => handleCopy('summary', summaryText)}
+                disabled={!summaryText.trim()}
+                title="نسخ"
+                aria-label="نسخ المختصر"
+                className="icon-btn-tactile flex h-12 w-12 items-center justify-center rounded-xl disabled:cursor-not-allowed disabled:opacity-30"
+              >
+                {copiedTarget === 'summary' ? (
+                  <Check className="h-6 w-6 text-bronze" strokeWidth={2.4} />
+                ) : (
+                  <Copy className="h-6 w-6" strokeWidth={1.95} />
+                )}
+              </button>
+            </div>
+
+            <div className="relative grid flex-1">
+              <div
+                aria-hidden="true"
+                className={`invisible min-h-[88px] sm:min-h-[100px] [grid-area:1/1] ${SUMMARY_TEXT_METRICS}`}
+              >
+                {(summaryText || ' ') + '\n'}
+              </div>
+              <textarea
+                id="summary-text-area"
+                dir="rtl"
+                value={summaryText}
+                onChange={(e) => onSummaryChange(e.target.value)}
+                placeholder="المختصر..."
+                aria-label="المختصر"
+                className={`absolute inset-0 h-full resize-none overflow-y-auto bg-transparent text-ink placeholder:text-ink-muted/55 focus:outline-none [grid-area:1/1] ${SUMMARY_TEXT_METRICS}`}
+              />
+            </div>
+          </section>
+        </>
+      )}
+
+      {toastVisible && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="no-print toast-fade-in primary-action pointer-events-none fixed bottom-7 left-1/2 z-50 flex items-center gap-2.5 px-5 py-3 text-[16px] font-bold"
+        >
+          <Check className="h-5 w-5" strokeWidth={2.5} />
+          <span>تم النسخ</span>
+        </div>
+      )}
+    </div>
+  );
+}

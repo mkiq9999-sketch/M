@@ -1,0 +1,429 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-sans: var(--app-font, "Cairo", Tahoma, Arial, sans-serif);
+  --font-letter: "Amiri", "Traditional Arabic", "IBM Plex Sans Arabic", serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  /* Map semantic Tailwind utilities strictly to CSS variables */
+  --color-canvas: var(--bg);
+  --color-surface: var(--surface);
+  --color-surface-muted: var(--surface-subtle);
+  --color-ink: var(--tx);
+  --color-ink-muted: var(--mu);
+  --color-line: var(--bd);
+  --color-rock: var(--pr);
+  --color-royal: var(--pr);
+  --color-bronze: var(--ac2);
+  --color-accent: var(--pr);
+  --color-accent-hover: var(--pr-hover);
+  --color-accent-medium: var(--pr);
+  --color-accent-soft: var(--pr-soft);
+  --color-warn-ink: var(--ac2);
+  --color-warn-surface: var(--ac2-soft);
+  --color-warn-line: var(--bd-strong);
+  --color-danger-ink: var(--danger);
+  --color-danger-surface: var(--danger-soft);
+  --color-accent3: var(--ac3);
+  --color-accent3-soft: var(--ac3-soft);
+  --color-on-primary: var(--on-pr);
+}
+
+:root {
+  color-scheme: light;
+  --bg: #f8fafc;
+  --surface: #ffffff;
+  --surface-card-bottom: #f1f5f9;
+  --surface-subtle: #e2e8f0;
+  --surface-hover: #cbd5e1;
+  --tx: #0f172a;
+  --mu: #475569;
+  --pr: #2563eb;
+  --pr-hover: #1d4ed8;
+  --pr-soft: rgba(37, 99, 235, 0.08);
+  --ac2: #b45309;
+  --ac2-soft: rgba(180, 83, 9, 0.09);
+  --ac3: #7c3aed;
+  --ac3-soft: rgba(124, 58, 237, 0.08);
+  --bd: #cbd5e1;
+  --bd-strong: #94a3b8;
+  --focus-ring: rgba(37, 99, 235, 0.25);
+  --danger: #dc2626;
+  --danger-soft: rgba(220, 38, 38, 0.09);
+  --on-pr: #ffffff;
+
+  --app-font: "Cairo", Tahoma, Arial, sans-serif;
+  --app-font-size: 16px;
+  --app-line-height: 1.8;
+  --card-radius: 1rem;
+}
+
+.dark {
+  color-scheme: dark;
+  --bg: #0f1319;
+  --surface: #171d26;
+  --surface-card-bottom: #131820;
+  --surface-subtle: #141a23;
+  --surface-hover: #1e2633;
+  --tx: #e6ebf2;
+  --mu: #94a2b8;
+  --pr: #7da6d9;
+  --pr-hover: #6994c9;
+  --pr-soft: rgba(125, 166, 217, 0.12);
+  --ac2: #d6a97a;
+  --ac2-soft: rgba(214, 169, 122, 0.12);
+  --ac3: #b49cc7;
+  --ac3-soft: rgba(180, 156, 199, 0.12);
+  --bd: #242e3d;
+  --bd-strong: #344257;
+  --focus-ring: rgba(125, 166, 217, 0.26);
+  --danger: #f87171;
+  --danger-soft: rgba(248, 113, 113, 0.14);
+  --on-pr: #0f172a;
+}
+
+@layer base {
+  html {
+    font-family: var(--app-font);
+    font-size: var(--app-font-size);
+    background-color: var(--bg);
+    color: var(--tx);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background-color: var(--bg);
+    background-image:
+      radial-gradient(circle at 85% 10%, var(--pr-soft), transparent 42%),
+      radial-gradient(circle at 12% 25%, var(--ac2-soft), transparent 40%),
+      radial-gradient(circle at 50% 90%, var(--ac3-soft), transparent 45%);
+    background-attachment: fixed;
+    color: var(--tx);
+    line-height: var(--app-line-height);
+  }
+
+  h1, h2, h3, h4 {
+    font-family: var(--app-font);
+    letter-spacing: -0.01em;
+  }
+
+  input, textarea, select {
+    font-size: 1.02rem;
+    line-height: 1.8;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--pr);
+    outline-offset: 2px;
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+/* Thin scrollbars colored with --bd-strong */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--bd-strong);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--pr);
+}
+
+/* ── Unified variable-driven cards, buttons, badges & rings (NO hardcoded colors) ── */
+.card-surface {
+  background: linear-gradient(180deg, var(--surface) 0%, var(--surface-card-bottom) 100%);
+  border: 1px solid var(--bd);
+  border-radius: var(--card-radius);
+  box-shadow:
+    inset 0 1px 0 var(--surface),
+    0 2px 6px var(--pr-soft),
+    0 12px 26px -14px rgba(0, 0, 0, 0.14);
+  transition: transform 150ms ease, box-shadow 150ms ease, border-color 150ms ease;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .card-surface:hover {
+    transform: translateY(-1px);
+    box-shadow:
+      inset 0 1px 0 var(--surface),
+      0 6px 16px var(--pr-soft),
+      0 16px 32px -16px rgba(0, 0, 0, 0.18);
+  }
+}
+
+.rect-surface-3d {
+  background: linear-gradient(180deg, var(--surface) 0%, var(--surface-card-bottom) 100%);
+  border: 2px solid var(--bd-strong);
+  border-radius: var(--card-radius);
+  box-shadow:
+    inset 0 1px 0 var(--surface),
+    0 2px 6px var(--pr-soft),
+    0 12px 28px -14px rgba(0, 0, 0, 0.14);
+  transition: transform 150ms ease, box-shadow 150ms ease, border-color 150ms ease;
+}
+
+.rect-surface-3d:focus-within {
+  border-color: var(--pr);
+  box-shadow:
+    inset 0 1px 0 var(--surface),
+    0 0 0 4px var(--focus-ring),
+    0 14px 30px -14px var(--pr-soft);
+}
+
+.rect-frame-original {
+  border-color: var(--bd-strong);
+}
+
+.rect-frame-corrected {
+  border-color: var(--pr);
+}
+
+.rect-frame-summary {
+  border-color: var(--ac2);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .rect-surface-3d:hover {
+    transform: translateY(-1px);
+  }
+}
+
+/* Primary action button (strictly derived from --pr and --pr-hover) */
+.primary-action,
+.btn-execute-3d {
+  background: linear-gradient(180deg, var(--pr) 0%, var(--pr-hover) 100%);
+  color: var(--on-pr);
+  border: 1px solid var(--pr-hover);
+  border-radius: var(--card-radius);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.22),
+    0 3px 0 var(--pr-hover),
+    0 10px 20px -8px var(--focus-ring);
+  transition: transform 150ms ease, box-shadow 150ms ease, filter 150ms ease;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.primary-action:hover:not(:disabled),
+.btn-execute-3d:hover:not(:disabled) {
+  transform: translateY(-1px);
+  filter: brightness(1.04);
+}
+
+.primary-action:active:not(:disabled),
+.btn-execute-3d:active:not(:disabled) {
+  transform: translateY(2px) scale(0.985);
+}
+
+/* Secondary button (strictly derived from CSS variables) */
+.btn-secondary,
+.clear-btn-3d {
+  background-color: var(--surface);
+  color: var(--tx);
+  border: 1.5px solid var(--bd-strong);
+  border-radius: var(--card-radius);
+  box-shadow:
+    inset 0 1px 0 var(--surface),
+    0 3px 0 var(--bd),
+    0 8px 16px -10px rgba(0, 0, 0, 0.14);
+  transition:
+    transform 150ms ease,
+    box-shadow 150ms ease,
+    border-color 150ms ease,
+    color 150ms ease,
+    background-color 150ms ease;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.btn-secondary:hover:not(:disabled),
+.clear-btn-3d:hover:not(:disabled) {
+  transform: translateY(-1px);
+  border-color: var(--pr);
+  color: var(--pr);
+  background-color: var(--pr-soft);
+}
+
+.btn-secondary:active:not(:disabled),
+.clear-btn-3d:active:not(:disabled) {
+  transform: translateY(2px) scale(0.985);
+}
+
+.clear-btn-3d:hover:not(:disabled) {
+  border-color: var(--danger);
+  color: var(--danger);
+  background-color: var(--danger-soft);
+}
+
+/* Icon badge strictly derived from --pr */
+.icon-badge {
+  background: var(--pr-soft);
+  color: var(--pr);
+  border: 1px solid var(--bd);
+}
+
+.icon-badge-ac2 {
+  background: var(--ac2-soft);
+  color: var(--ac2);
+  border: 1px solid var(--bd);
+}
+
+.logo-badge-3d {
+  background: linear-gradient(135deg, var(--pr) 0%, var(--pr-hover) 100%);
+  color: var(--on-pr);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.3),
+    0 6px 14px -4px var(--focus-ring);
+}
+
+/* 3D Sidebar & tactile nav buttons */
+.sidebar-3d {
+  background: linear-gradient(180deg, var(--surface) 0%, var(--surface-card-bottom) 100%);
+  border-left: 2px solid var(--bd);
+  box-shadow: -6px 0 24px -14px rgba(0, 0, 0, 0.16);
+}
+
+.nav-item-3d {
+  background-color: var(--surface);
+  color: var(--tx);
+  border: 1.5px solid var(--bd);
+  border-radius: var(--card-radius);
+  box-shadow:
+    inset 0 1px 0 var(--surface),
+    0 3px 0 var(--bd),
+    0 6px 12px -8px rgba(0, 0, 0, 0.12);
+  transition:
+    transform 150ms ease,
+    box-shadow 150ms ease,
+    border-color 150ms ease,
+    background-color 150ms ease,
+    color 150ms ease;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.nav-item-3d:hover {
+  transform: translateY(-1px) translateX(-2px);
+  border-color: var(--pr);
+  background-color: var(--pr-soft);
+  color: var(--pr);
+}
+
+.nav-item-3d:active {
+  transform: translateY(2px) scale(0.985);
+}
+
+.nav-item-3d-active {
+  background: var(--pr-soft);
+  color: var(--pr);
+  border: 1.5px solid var(--pr);
+  border-radius: var(--card-radius);
+  box-shadow:
+    inset 0 1px 0 var(--surface),
+    0 3px 0 var(--pr),
+    0 10px 18px -10px var(--focus-ring);
+  transition: transform 150ms ease, box-shadow 150ms ease;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.nav-item-3d-active:hover {
+  transform: translateY(-1px) translateX(-2px);
+}
+
+.nav-item-3d-active:active {
+  transform: translateY(2px) scale(0.985);
+}
+
+.icon-btn-tactile {
+  color: var(--mu);
+  border: 1px solid transparent;
+  transition:
+    transform 150ms ease,
+    background-color 150ms ease,
+    color 150ms ease,
+    border-color 150ms ease;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.icon-btn-tactile:hover:not(:disabled) {
+  transform: translateY(-1px) scale(1.05);
+  color: var(--pr);
+  background-color: var(--pr-soft);
+  border-color: var(--bd);
+}
+
+.icon-btn-tactile:active:not(:disabled) {
+  transform: scale(0.93);
+}
+
+@keyframes toastFadeIn {
+  from {
+    opacity: 0;
+    transform: translate(-50%, 8px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, 0) scale(1);
+  }
+}
+
+.toast-fade-in {
+  animation: toastFadeIn 180ms ease forwards;
+}
+
+/* Respect user system reduced-motion setting */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+
+  .card-surface:hover,
+  .rect-surface-3d:hover,
+  .nav-item-3d:hover,
+  .nav-item-3d-active:hover,
+  .primary-action:hover,
+  .btn-execute-3d:hover,
+  .btn-secondary:hover,
+  .clear-btn-3d:hover,
+  .icon-btn-tactile:hover {
+    transform: none !important;
+  }
+}
+
+/* Print stylesheet */
+@media print {
+  body {
+    background: #ffffff !important;
+    background-image: none !important;
+    color: #000000 !important;
+  }
+
+  .no-print {
+    display: none !important;
+  }
+
+  .print-only-target {
+    border: none !important;
+    background: #ffffff !important;
+    color: #000000 !important;
+    padding: 0 !important;
+    margin: 0 !important;
+    box-shadow: none !important;
+  }
+}
