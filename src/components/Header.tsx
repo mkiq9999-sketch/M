@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Menu, Sun, Moon, User, Palette } from 'lucide-react';
 import type { ActiveView } from '../types';
+import { HeaderShareInstallButton } from './HeaderShareInstallButton';
 
 interface HeaderProps {
   activeView: ActiveView;
@@ -52,7 +53,7 @@ export function Header({
 
   return (
     <header className="no-print sticky top-0 z-30 flex h-[80px] shrink-0 items-center justify-between border-b-2 border-line bg-surface/95 px-5 backdrop-blur-md sm:px-8">
-      {/* Right side: Hamburger toggle + View title */}
+      {/* Right side: Hamburger toggle + View title + Share/PWA button */}
       <div className="flex items-center gap-4">
         <button
           type="button"
@@ -64,9 +65,12 @@ export function Header({
         </button>
 
         <div className="flex flex-col">
-          <span className="text-[19px] font-bold text-rock sm:text-[22px]">
-            {VIEW_TITLES[activeView] || 'مساحة العمل'}
-          </span>
+          <div className="flex items-center gap-2.5">
+            <span className="text-[19px] font-bold text-rock sm:text-[22px]">
+              {VIEW_TITLES[activeView] || 'مساحة العمل'}
+            </span>
+            <HeaderShareInstallButton />
+          </div>
           <span className="text-[13px] font-medium text-ink-muted">
             سَديد — المساعد الإداري الذكي
             {clockText ? ` · ${clockText}` : ''}

@@ -117,15 +117,79 @@ function buildMobasharaTemplate(now: string): DynamicBookTemplate {
   };
 }
 
+function buildInfikakTemplate(now: string): DynamicBookTemplate {
+  return {
+    id: 'TPL_DIRECT_INFIKAK_01',
+    name: 'كتاب انفكاك منتسب',
+    category: 'شؤون المنتسبين',
+    description:
+      'إعداد كتاب انفكاك رسمي وفق الكليشة المعتمدة مع البحث الفوري عن المنتسب من قاعدة البيانات وتحديد وقت الانفكاك (ب.ظ / ق.ظ).',
+    bodyTemplate:
+      'إشارة إلى كتابكم ذي العدد ({{letter_number}}) في ({{letter_date}})، انفك السيد ({{staff_member_inline}}) من قسمنا بتاريخ ({{detachment_date}}) ({{detachment_time}})، للتفضل بالعلم مع التقدير.',
+    fields: [
+      {
+        id: 'f_inf_num',
+        key: 'letter_number',
+        label: 'رقم الكتاب',
+        type: 'short_text',
+        order: 1,
+        required: true,
+        placeholder: 'مثال: 19922',
+      },
+      {
+        id: 'f_inf_ldate',
+        key: 'letter_date',
+        label: 'تاريخ الكتاب',
+        type: 'date',
+        order: 2,
+        required: true,
+      },
+      {
+        id: 'f_inf_staff',
+        key: 'staff_member',
+        label: 'المنتسب',
+        type: 'staff_single',
+        order: 3,
+        required: true,
+        placeholder: 'ابدأ بكتابة اسم المنتسب أو رقمه الوظيفي...',
+      },
+      {
+        id: 'f_inf_ddate',
+        key: 'detachment_date',
+        label: 'تاريخ الانفكاك',
+        type: 'date',
+        order: 4,
+        required: true,
+      },
+      {
+        id: 'f_inf_time',
+        key: 'detachment_time',
+        label: 'وقت الانفكاك',
+        type: 'select',
+        order: 5,
+        required: true,
+        options: ['ب.ظ', 'ق.ظ'],
+        defaultValue: 'ب.ظ',
+      },
+    ],
+    isActive: true,
+    isFavorite: true,
+    isSample: false,
+    createdAt: now,
+    updatedAt: now,
+  };
+}
+
 /**
  * Seeded experimental templates clearly marked as non-approved demos so the user
  * can test every dynamic engine capability before adding their own official texts,
- * alongside the official المباشرة template.
+ * alongside the official المباشرة and الانفكاك templates.
  */
 function buildInitialDemoTemplates(): DynamicBookTemplate[] {
   const now = new Date().toISOString();
   return [
     buildMobasharaTemplate(now),
+    buildInfikakTemplate(now),
     {
       id: 'TPL_DEMO_FLEX_01',
       name: '[قالب تجريبي] نموذج تكليف منتسب مع شروط مرنة',
@@ -305,6 +369,14 @@ export function loadTemplatesStore(): TemplatesStoreData {
         templates = [buildMobasharaTemplate(new Date().toISOString()), ...templates];
       }
       seededDefaults.push('TPL_DIRECT_MOBASHARA_01');
+      atomicWriteJson(TEMPLATES_FILE, { categories, templates, seededDefaults });
+    }
+
+    if (!seededDefaults.includes('TPL_DIRECT_INFIKAK_01')) {
+      if (!templates.some((t) => t.id === 'TPL_DIRECT_INFIKAK_01')) {
+        templates = [buildInfikakTemplate(new Date().toISOString()), ...templates];
+      }
+      seededDefaults.push('TPL_DIRECT_INFIKAK_01');
       atomicWriteJson(TEMPLATES_FILE, { categories, templates, seededDefaults });
     }
 

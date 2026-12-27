@@ -230,7 +230,7 @@ export function formatApprovedStaffInline(entry: StaffEntry): string {
   if (entry.needsReview || !entry.employeeId) {
     return `${safeName} / يرجى مراجعة الرقم الوظيفي`;
   }
-  return `${safeName} / الرقم الوظيفي ${entry.employeeId}`;
+  return `${safeName} / الرقم الوظيفي (${entry.employeeId})`;
 }
 
 export function isStaffSelectionValue(val: unknown): val is StaffSelectionValue {

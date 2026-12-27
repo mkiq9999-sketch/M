@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <rect width="512" height="512" rx="128" fill="#2c4f7c"/>
+  <circle cx="256" cy="256" r="210" stroke="#f6c453" stroke-width="6" stroke-opacity="0.4" fill="none"/>
+  <!-- Decorative Document Card -->
+  <rect x="120" y="100" width="272" height="312" rx="24" fill="#ffffff" filter="drop-shadow(0 12px 24px rgba(0,0,0,0.18))"/>
+  <!-- Document Header Banner -->
+  <path d="M 120 124 C 120 110.7 130.7 100 144 100 L 368 100 C 381.3 100 392 110.7 392 124 L 392 168 L 120 168 Z" fill="#1e3a5f"/>
+  <!-- Decorative Emblem in Banner -->
+  <circle cx="256" cy="134" r="16" fill="#f6c453"/>
+  <path d="M 252 134 L 256 126 L 260 134 L 256 142 Z" fill="#1e3a5f"/>
+  <!-- Document Content Lines -->
+  <rect x="160" y="200" width="192" height="14" rx="7" fill="#2c4f7c" fill-opacity="0.85"/>
+  <rect x="160" y="232" width="160" height="12" rx="6" fill="#64748b" fill-opacity="0.6"/>
+  <rect x="160" y="260" width="180" height="12" rx="6" fill="#64748b" fill-opacity="0.6"/>
+  <rect x="160" y="288" width="130" height="12" rx="6" fill="#64748b" fill-opacity="0.6"/>
+  <!-- Stamp / Seal Badge -->
+  <circle cx="330" cy="350" r="34" fill="#f6c453" fill-opacity="0.2" stroke="#d97706" stroke-width="3" stroke-dasharray="4 2"/>
+  <circle cx="330" cy="350" r="24" fill="#f6c453" fill-opacity="0.35"/>
+  <path d="M 322 350 L 328 356 L 338 344" stroke="#b45309" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

@@ -14,6 +14,7 @@ import {
   Users,
   Sparkles,
   UserCheck,
+  UserMinus,
   AlertTriangle,
   Truck,
   Plus,
@@ -85,6 +86,7 @@ type CopyTarget =
   | 'posManagers'
   | 'posStaff'
   | 'mobashara'
+  | 'infikak'
   | 'dispatch';
 type WorkspaceTask = 'assistant' | 'daily_position' | 'mobashara' | 'dispatch';
 
@@ -153,6 +155,23 @@ export function ThreeRectanglesWorkspace({
   const [mobOutputText, setMobOutputText] = useState('');
   const [mobError, setMobError] = useState('');
   const [mobWarning, setMobWarning] = useState('');
+
+  // Sub-mode switcher for unified «المباشرة والانفكاك»: 'mobashara' (right) vs 'infikak' (left)
+  const [mobSubMode, setMobSubMode] = useState<'mobashara' | 'infikak'>('mobashara');
+
+  // الانفكاك («الانفكاك») independent state inside workspace
+  const [infLetterNumber, setInfLetterNumber] = useState('');
+  const [infLetterDate, setInfLetterDate] = useState<string>(
+    () => getBaghdadNow(new Date(Date.now() + clockOffsetMs)).isoDate,
+  );
+  const [infStaff, setInfStaff] = useState<StaffSelectionValue | ''>('');
+  const [infDate, setInfDate] = useState<string>(
+    () => getBaghdadNow(new Date(Date.now() + clockOffsetMs)).isoDate,
+  );
+  const [infTime, setInfTime] = useState<'ب.ظ' | 'ق.ظ'>('ب.ظ');
+  const [infOutputText, setInfOutputText] = useState('');
+  const [infError, setInfError] = useState('');
+  const [infWarning, setInfWarning] = useState('');
 
   // الإيفادات («الإيفادات») independent state inside workspace
   const [dispGovernorate, setDispGovernorate] = useState('');
@@ -319,7 +338,10 @@ export function ThreeRectanglesWorkspace({
     setWorkspaceTask('mobashara');
     if (!mobLetterDate) setMobLetterDate(baghdadToday.isoDate);
     if (!mobResumptionDate) setMobResumptionDate(baghdadToday.isoDate);
+    if (!infLetterDate) setInfLetterDate(baghdadToday.isoDate);
+    if (!infDate) setInfDate(baghdadToday.isoDate);
     setMobError('');
+    setInfError('');
   }
 
   function handleOpenDispatchTask() {
@@ -427,6 +449,85 @@ export function ThreeRectanglesWorkspace({
     setMobOutputText('');
     setMobError('');
     setMobWarning('');
+  }
+
+  function handleGenerateInfikak() {
+    const cleanNum = infLetterNumber.trim();
+    if (!cleanNum) {
+      setInfError('أدخل رقم الكتاب أولاً.');
+      return;
+    }
+
+    const parsedLetterDate = parseIsoCalendarDate(infLetterDate);
+    if (!parsedLetterDate) {
+      setInfError('اختر تاريخ الكتاب بشكل صحيح.');
+      return;
+    }
+
+    if (!infStaff) {
+      setInfError('ابحث عن المنتسب واختره من قاعدة البيانات المعتمدة أولاً.');
+      return;
+    }
+
+    const matchedStaff = resolveStaffSelection(infStaff, staffEntries);
+    if (!matchedStaff) {
+      setInfError('المنتسب المحدد غير موجود في قاعدة البيانات المعتمدة.');
+      return;
+    }
+
+    const parsedInfDate = parseIsoCalendarDate(infDate);
+    if (!parsedInfDate) {
+      setInfError('اختر تاريخ الانفكاك بشكل صحيح.');
+      return;
+    }
+
+    const letterDateFmt = formatCalendarDate(
+      parsedLetterDate.year,
+      parsedLetterDate.month,
+      parsedLetterDate.day,
+    );
+    const infDateFmt = formatCalendarDate(
+      parsedInfDate.year,
+      parsedInfDate.month,
+      parsedInfDate.day,
+    );
+    const staffInline = formatApprovedStaffInline(matchedStaff);
+
+    setInfError('');
+    setInfWarning(
+      matchedStaff.needsReview
+        ? `تنبيه: الرقم الوظيفي للمنتسب «${matchedStaff.name}» موسوم للمراجعة (تحقق من عدم التكرار).`
+        : '',
+    );
+
+    const rawInfikakText = `إشارة إلى كتابكم ذي العدد (${cleanNum}) في (${letterDateFmt})، انفك السيد (${staffInline}) من قسمنا بتاريخ (${infDateFmt}) (${infTime})، للتفضل بالعلم مع التقدير.`;
+    const proofreadInfikak = proofreadGeneratedLetter(
+      rawInfikakText,
+      [
+        cleanNum,
+        letterDateFmt,
+        matchedStaff.name,
+        matchedStaff.employeeId,
+        infDateFmt,
+        infTime,
+        'ق.ظ',
+        'ب.ظ',
+      ],
+      true,
+    ).text;
+
+    setInfOutputText(proofreadInfikak);
+  }
+
+  function handleClearInfikak() {
+    setInfLetterNumber('');
+    setInfLetterDate(baghdadToday.isoDate);
+    setInfStaff('');
+    setInfDate(baghdadToday.isoDate);
+    setInfTime('ب.ظ');
+    setInfOutputText('');
+    setInfError('');
+    setInfWarning('');
   }
 
   // Dispatch («الإيفادات») handlers
@@ -626,7 +727,7 @@ export function ThreeRectanglesWorkspace({
             }`}
           >
             <UserCheck className="h-5 w-5" strokeWidth={2.1} />
-            <span>المباشرات</span>
+            <span>المباشرة والانفكاك</span>
           </button>
 
           <button
@@ -1311,195 +1412,426 @@ export function ThreeRectanglesWorkspace({
         </div>
       ) : workspaceTask === 'mobashara' ? (
         <div className="flex w-full flex-col gap-6">
-          <div className="grid grid-cols-1 gap-6 lg:grid-cols-2 lg:gap-8">
-            {/* المباشرات Clean Input Card */}
-            <section className="card-surface space-y-5 p-5 sm:p-7">
-              <div className="flex items-center gap-3 border-b border-line pb-3.5">
-                <span className="icon-badge flex h-10 w-10 items-center justify-center rounded-xl">
-                  <UserCheck className="h-5 w-5" strokeWidth={2.1} />
-                </span>
-                <h2 className="text-[20px] font-bold text-rock">بيانات المباشرة</h2>
-              </div>
-
-              {mobError && (
-                <div
-                  role="alert"
-                  className="rounded-xl border border-danger-ink/40 bg-danger-surface px-4 py-3 text-[14.5px] font-bold text-danger-ink"
-                >
-                  {mobError}
-                </div>
-              )}
-
-              {mobWarning && (
-                <div className="flex items-center gap-2 rounded-xl border border-warn-line bg-warn-surface px-4 py-3 text-[14px] font-semibold text-warn-ink">
-                  <AlertTriangle className="h-4 w-4 shrink-0" />
-                  <span>{mobWarning}</span>
-                </div>
-              )}
-
-              {/* Row 1: رقم الكتاب وجنبه تاريخ الكتاب */}
-              <div className="grid grid-cols-1 gap-4 sm:grid-cols-12 sm:items-end">
-                <div className="sm:col-span-5">
-                  <label
-                    htmlFor="mobashara-letter-number"
-                    className="mb-1.5 block text-[15px] font-bold text-rock"
-                  >
-                    رقم الكتاب <span className="text-danger-ink">*</span>
-                  </label>
-                  <input
-                    id="mobashara-letter-number"
-                    type="text"
-                    value={mobLetterNumber}
-                    onChange={(e) => {
-                      setMobLetterNumber(e.target.value);
-                      if (mobError) setMobError('');
-                    }}
-                    placeholder="مثال: 1234"
-                    className="h-12 w-full rounded-xl border border-line bg-surface px-4 text-[16px] font-semibold text-ink focus:border-accent focus:outline-none"
-                  />
-                </div>
-
-                <div className="sm:col-span-7">
-                  <ClearDatePicker
-                    label="تاريخ الكتاب"
-                    required
-                    showQuickSelect={false}
-                    value={mobLetterDate}
-                    onChange={(iso) => {
-                      setMobLetterDate(iso);
-                      if (mobError) setMobError('');
-                    }}
-                    baghdadToday={baghdadToday}
-                    dateInputId="mobashara-letter-date"
-                  />
-                </div>
-              </div>
-
-              {/* Row 2: تحته مستطيل اسم المنتسب */}
-              <div>
-                <label
-                  htmlFor="mobashara-staff-search"
-                  className="mb-1.5 block text-[15px] font-bold text-rock"
-                >
-                  اسم المنتسب <span className="text-danger-ink">*</span>
-                </label>
-                <StaffSearchInput
-                  staffEntries={staffEntries}
-                  mode="single"
-                  inputId="mobashara-staff-search"
-                  ariaLabel="البحث الفوري عن اسم المنتسب لكتاب المباشرة"
-                  placeholder="ابدأ بكتابة اسم المنتسب أو رقمه الوظيفي..."
-                  value={mobStaff}
-                  onChangeSingle={(picked) => {
-                    setMobStaff(picked);
-                    if (mobError) setMobError('');
-                  }}
-                />
-              </div>
-
-              {/* Row 3: تحته تاريخ المباشرة وجنبه وقت المباشرة */}
-              <div className="grid grid-cols-1 gap-4 sm:grid-cols-12 sm:items-end">
-                <div className="sm:col-span-7">
-                  <ClearDatePicker
-                    label="تاريخ المباشرة"
-                    required
-                    showQuickSelect={false}
-                    value={mobResumptionDate}
-                    onChange={(iso) => {
-                      setMobResumptionDate(iso);
-                      if (mobError) setMobError('');
-                    }}
-                    baghdadToday={baghdadToday}
-                    dateInputId="mobashara-resumption-date"
-                  />
-                </div>
-
-                <div className="sm:col-span-5">
-                  <label
-                    htmlFor="mobashara-time"
-                    className="mb-1.5 block text-[15px] font-bold text-rock"
-                  >
-                    وقت المباشرة <span className="text-danger-ink">*</span>
-                  </label>
-                  <select
-                    id="mobashara-time"
-                    value={mobResumptionTime}
-                    onChange={(e) =>
-                      setMobResumptionTime(e.target.value === 'ب.ظ' ? 'ب.ظ' : 'ق.ظ')
-                    }
-                    className="h-12 w-full rounded-xl border border-line bg-surface px-4 text-[16px] font-bold text-ink focus:border-accent focus:outline-none"
-                  >
-                    <option value="ق.ظ">ق.ظ</option>
-                    <option value="ب.ظ">ب.ظ</option>
-                  </select>
-                </div>
-              </div>
-
-              <div className="flex items-center gap-3 pt-2">
-                <button
-                  type="button"
-                  onClick={handleGenerateMobashara}
-                  className="btn-execute-3d flex h-12 flex-1 items-center justify-center gap-2.5 px-6 text-[17px] font-bold"
-                >
-                  <CheckCircle2 className="h-6 w-6" strokeWidth={2.2} />
-                  <span>إنشاء كتاب المباشرة</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={handleClearMobashara}
-                  title="مسح حقول المباشرة"
-                  aria-label="مسح حقول المباشرة"
-                  className="clear-btn-3d flex h-12 items-center justify-center gap-2 px-5 text-[15.5px] font-bold"
-                >
-                  <Trash2 className="h-5 w-5" />
-                  <span>مسح</span>
-                </button>
-              </div>
-            </section>
-
-            {/* المباشرات Directly-Editable Output Rectangle */}
-            <section
-              aria-label="نص كتاب المباشرة"
-              className="rect-surface-3d rect-frame-corrected flex min-h-[380px] flex-col overflow-hidden"
+          {/* Sub-mode selector: 1. المباشرة (right) | 2. الانفكاك (left) */}
+          <div className="flex flex-wrap items-center gap-3">
+            <div
+              role="tablist"
+              aria-label="خيارات المباشرة والانفكاك"
+              className="flex items-center gap-2 rounded-xl border border-line bg-surface p-1 shadow-xs"
             >
-              <div className="no-print flex items-center justify-between gap-3 border-b border-line bg-accent-soft px-6 py-4 sm:px-8">
-                <div className="flex items-center gap-3.5">
-                  <span className="icon-badge flex h-11 w-11 items-center justify-center rounded-xl">
-                    <FileText className="h-6 w-6" strokeWidth={2.05} />
+              <button
+                type="button"
+                role="tab"
+                aria-selected={mobSubMode === 'mobashara'}
+                onClick={() => setMobSubMode('mobashara')}
+                className={`flex h-10 items-center gap-2 rounded-lg px-5 text-[15px] font-bold transition-all ${
+                  mobSubMode === 'mobashara'
+                    ? 'bg-accent text-on-primary shadow-sm'
+                    : 'text-ink-muted hover:text-ink'
+                }`}
+              >
+                <UserCheck className="h-4 w-4" />
+                <span>المباشرة</span>
+              </button>
+
+              <button
+                type="button"
+                role="tab"
+                aria-selected={mobSubMode === 'infikak'}
+                onClick={() => setMobSubMode('infikak')}
+                className={`flex h-10 items-center gap-2 rounded-lg px-5 text-[15px] font-bold transition-all ${
+                  mobSubMode === 'infikak'
+                    ? 'bg-accent text-on-primary shadow-sm'
+                    : 'text-ink-muted hover:text-ink'
+                }`}
+              >
+                <UserMinus className="h-4 w-4" />
+                <span>الانفكاك</span>
+              </button>
+            </div>
+          </div>
+
+          {mobSubMode === 'mobashara' ? (
+            <div className="grid grid-cols-1 gap-6 lg:grid-cols-2 lg:gap-8">
+              {/* المباشرات Clean Input Card */}
+              <section className="card-surface space-y-5 p-5 sm:p-7">
+                <div className="flex items-center gap-3 border-b border-line pb-3.5">
+                  <span className="icon-badge flex h-10 w-10 items-center justify-center rounded-xl">
+                    <UserCheck className="h-5 w-5" strokeWidth={2.1} />
                   </span>
-                  <h2 className="text-[21px] font-bold text-rock sm:text-[23px]">
-                    نص كتاب المباشرة
-                  </h2>
+                  <h2 className="text-[20px] font-bold text-rock">بيانات المباشرة</h2>
                 </div>
 
-                <button
-                  type="button"
-                  onClick={() => handleCopy('mobashara', mobOutputText)}
-                  disabled={!mobOutputText.trim()}
-                  title="نسخ كتاب المباشرة"
-                  aria-label="نسخ كتاب المباشرة"
-                  className="icon-btn-tactile flex h-12 w-12 items-center justify-center rounded-xl disabled:cursor-not-allowed disabled:opacity-30"
-                >
-                  {copiedTarget === 'mobashara' ? (
-                    <Check className="h-6 w-6 text-accent" strokeWidth={2.4} />
-                  ) : (
-                    <Copy className="h-6 w-6" strokeWidth={1.95} />
-                  )}
-                </button>
-              </div>
+                {mobError && (
+                  <div
+                    role="alert"
+                    className="rounded-xl border border-danger-ink/40 bg-danger-surface px-4 py-3 text-[14.5px] font-bold text-danger-ink"
+                  >
+                    {mobError}
+                  </div>
+                )}
 
-              <textarea
-                id="mobashara-output-area"
-                dir="rtl"
-                value={mobOutputText}
-                onChange={(e) => setMobOutputText(e.target.value)}
-                placeholder="أكمل البيانات ثم اضغط «إنشاء كتاب المباشرة» ليظهر النص النهائي هنا جاهزاً للتعديل والنسخ..."
-                aria-label="نص كتاب المباشرة النهائي"
-                className={`min-h-[300px] flex-1 resize-y bg-transparent text-ink placeholder:text-ink-muted/55 focus:outline-none ${MAIN_TEXT_METRICS}`}
-              />
-            </section>
-          </div>
+                {mobWarning && (
+                  <div className="flex items-center gap-2 rounded-xl border border-warn-line bg-warn-surface px-4 py-3 text-[14px] font-semibold text-warn-ink">
+                    <AlertTriangle className="h-4 w-4 shrink-0" />
+                    <span>{mobWarning}</span>
+                  </div>
+                )}
+
+                {/* Row 1: رقم الكتاب وجنبه تاريخ الكتاب */}
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-12 sm:items-end">
+                  <div className="sm:col-span-5">
+                    <label
+                      htmlFor="mobashara-letter-number"
+                      className="mb-1.5 block text-[15px] font-bold text-rock"
+                    >
+                      رقم الكتاب <span className="text-danger-ink">*</span>
+                    </label>
+                    <input
+                      id="mobashara-letter-number"
+                      type="text"
+                      value={mobLetterNumber}
+                      onChange={(e) => {
+                        setMobLetterNumber(e.target.value);
+                        if (mobError) setMobError('');
+                      }}
+                      placeholder="مثال: 1234"
+                      className="h-12 w-full rounded-xl border border-line bg-surface px-4 text-[16px] font-semibold text-ink focus:border-accent focus:outline-none"
+                    />
+                  </div>
+
+                  <div className="sm:col-span-7">
+                    <ClearDatePicker
+                      label="تاريخ الكتاب"
+                      required
+                      showQuickSelect={false}
+                      value={mobLetterDate}
+                      onChange={(iso) => {
+                        setMobLetterDate(iso);
+                        if (mobError) setMobError('');
+                      }}
+                      baghdadToday={baghdadToday}
+                      dateInputId="mobashara-letter-date"
+                    />
+                  </div>
+                </div>
+
+                {/* Row 2: تحته مستطيل اسم المنتسب */}
+                <div>
+                  <label
+                    htmlFor="mobashara-staff-search"
+                    className="mb-1.5 block text-[15px] font-bold text-rock"
+                  >
+                    اسم المنتسب <span className="text-danger-ink">*</span>
+                  </label>
+                  <StaffSearchInput
+                    staffEntries={staffEntries}
+                    mode="single"
+                    inputId="mobashara-staff-search"
+                    ariaLabel="البحث الفوري عن اسم المنتسب لكتاب المباشرة"
+                    placeholder="ابدأ بكتابة اسم المنتسب أو رقمه الوظيفي..."
+                    value={mobStaff}
+                    onChangeSingle={(picked) => {
+                      setMobStaff(picked);
+                      if (mobError) setMobError('');
+                    }}
+                  />
+                </div>
+
+                {/* Row 3: تحته تاريخ المباشرة وجنبه وقت المباشرة */}
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-12 sm:items-end">
+                  <div className="sm:col-span-7">
+                    <ClearDatePicker
+                      label="تاريخ المباشرة"
+                      required
+                      showQuickSelect={false}
+                      value={mobResumptionDate}
+                      onChange={(iso) => {
+                        setMobResumptionDate(iso);
+                        if (mobError) setMobError('');
+                      }}
+                      baghdadToday={baghdadToday}
+                      dateInputId="mobashara-resumption-date"
+                    />
+                  </div>
+
+                  <div className="sm:col-span-5">
+                    <label
+                      htmlFor="mobashara-time"
+                      className="mb-1.5 block text-[15px] font-bold text-rock"
+                    >
+                      وقت المباشرة <span className="text-danger-ink">*</span>
+                    </label>
+                    <select
+                      id="mobashara-time"
+                      value={mobResumptionTime}
+                      onChange={(e) =>
+                        setMobResumptionTime(e.target.value === 'ب.ظ' ? 'ب.ظ' : 'ق.ظ')
+                      }
+                      className="h-12 w-full rounded-xl border border-line bg-surface px-4 text-[16px] font-bold text-ink focus:border-accent focus:outline-none"
+                    >
+                      <option value="ق.ظ">ق.ظ</option>
+                      <option value="ب.ظ">ب.ظ</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-3 pt-2">
+                  <button
+                    type="button"
+                    onClick={handleGenerateMobashara}
+                    className="btn-execute-3d flex h-12 flex-1 items-center justify-center gap-2.5 px-6 text-[17px] font-bold"
+                  >
+                    <CheckCircle2 className="h-6 w-6" strokeWidth={2.2} />
+                    <span>إنشاء كتاب المباشرة</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleClearMobashara}
+                    title="مسح حقول المباشرة"
+                    aria-label="مسح حقول المباشرة"
+                    className="clear-btn-3d flex h-12 items-center justify-center gap-2 px-5 text-[15.5px] font-bold"
+                  >
+                    <Trash2 className="h-5 w-5" />
+                    <span>مسح</span>
+                  </button>
+                </div>
+              </section>
+
+              {/* المباشرات Directly-Editable Output Rectangle */}
+              <section
+                aria-label="نص كتاب المباشرة"
+                className="rect-surface-3d rect-frame-corrected flex min-h-[380px] flex-col overflow-hidden"
+              >
+                <div className="no-print flex items-center justify-between gap-3 border-b border-line bg-accent-soft px-6 py-4 sm:px-8">
+                  <div className="flex items-center gap-3.5">
+                    <span className="icon-badge flex h-11 w-11 items-center justify-center rounded-xl">
+                      <FileText className="h-6 w-6" strokeWidth={2.05} />
+                    </span>
+                    <h2 className="text-[21px] font-bold text-rock sm:text-[23px]">
+                      نص كتاب المباشرة
+                    </h2>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => handleCopy('mobashara', mobOutputText)}
+                    disabled={!mobOutputText.trim()}
+                    title="نسخ كتاب المباشرة"
+                    aria-label="نسخ كتاب المباشرة"
+                    className="icon-btn-tactile flex h-12 w-12 items-center justify-center rounded-xl disabled:cursor-not-allowed disabled:opacity-30"
+                  >
+                    {copiedTarget === 'mobashara' ? (
+                      <Check className="h-6 w-6 text-accent" strokeWidth={2.4} />
+                    ) : (
+                      <Copy className="h-6 w-6" strokeWidth={1.95} />
+                    )}
+                  </button>
+                </div>
+
+                <textarea
+                  id="mobashara-output-area"
+                  dir="rtl"
+                  value={mobOutputText}
+                  onChange={(e) => setMobOutputText(e.target.value)}
+                  placeholder="أكمل البيانات ثم اضغط «إنشاء كتاب المباشرة» ليظهر النص النهائي هنا جاهزاً للتعديل والنسخ..."
+                  aria-label="نص كتاب المباشرة النهائي"
+                  className={`min-h-[300px] flex-1 resize-y bg-transparent text-ink placeholder:text-ink-muted/55 focus:outline-none ${MAIN_TEXT_METRICS}`}
+                />
+              </section>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 gap-6 lg:grid-cols-2 lg:gap-8">
+              {/* الانفكاك Clean Input Card */}
+              <section className="card-surface space-y-5 p-5 sm:p-7">
+                <div className="flex items-center gap-3 border-b border-line pb-3.5">
+                  <span className="icon-badge flex h-10 w-10 items-center justify-center rounded-xl">
+                    <UserMinus className="h-5 w-5" strokeWidth={2.1} />
+                  </span>
+                  <h2 className="text-[20px] font-bold text-rock">بيانات الانفكاك</h2>
+                </div>
+
+                {infError && (
+                  <div
+                    role="alert"
+                    className="rounded-xl border border-danger-ink/40 bg-danger-surface px-4 py-3 text-[14.5px] font-bold text-danger-ink"
+                  >
+                    {infError}
+                  </div>
+                )}
+
+                {infWarning && (
+                  <div className="flex items-center gap-2 rounded-xl border border-warn-line bg-warn-surface px-4 py-3 text-[14px] font-semibold text-warn-ink">
+                    <AlertTriangle className="h-4 w-4 shrink-0" />
+                    <span>{infWarning}</span>
+                  </div>
+                )}
+
+                {/* Row 1: رقم الكتاب وجنبه تاريخ الكتاب */}
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-12 sm:items-end">
+                  <div className="sm:col-span-5">
+                    <label
+                      htmlFor="infikak-letter-number"
+                      className="mb-1.5 block text-[15px] font-bold text-rock"
+                    >
+                      رقم الكتاب <span className="text-danger-ink">*</span>
+                    </label>
+                    <input
+                      id="infikak-letter-number"
+                      type="text"
+                      value={infLetterNumber}
+                      onChange={(e) => {
+                        setInfLetterNumber(e.target.value);
+                        if (infError) setInfError('');
+                      }}
+                      placeholder="مثال: 1234"
+                      className="h-12 w-full rounded-xl border border-line bg-surface px-4 text-[16px] font-semibold text-ink focus:border-accent focus:outline-none"
+                    />
+                  </div>
+
+                  <div className="sm:col-span-7">
+                    <ClearDatePicker
+                      label="تاريخ الكتاب"
+                      required
+                      showQuickSelect={false}
+                      value={infLetterDate}
+                      onChange={(iso) => {
+                        setInfLetterDate(iso);
+                        if (infError) setInfError('');
+                      }}
+                      baghdadToday={baghdadToday}
+                      dateInputId="infikak-letter-date"
+                    />
+                  </div>
+                </div>
+
+                {/* Row 2: مستطيل اسم المنتسب */}
+                <div>
+                  <label
+                    htmlFor="infikak-staff-search"
+                    className="mb-1.5 block text-[15px] font-bold text-rock"
+                  >
+                    اسم المنتسب <span className="text-danger-ink">*</span>
+                  </label>
+                  <StaffSearchInput
+                    staffEntries={staffEntries}
+                    mode="single"
+                    inputId="infikak-staff-search"
+                    ariaLabel="البحث الفوري عن اسم المنتسب لكتاب الانفكاك"
+                    placeholder="ابدأ بكتابة اسم المنتسب أو رقمه الوظيفي..."
+                    value={infStaff}
+                    onChangeSingle={(picked) => {
+                      setInfStaff(picked);
+                      if (infError) setInfError('');
+                    }}
+                  />
+                </div>
+
+                {/* Row 3: تاريخ الانفكاك وجنبه وقت الانفكاك */}
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-12 sm:items-end">
+                  <div className="sm:col-span-7">
+                    <ClearDatePicker
+                      label="تاريخ الانفكاك"
+                      required
+                      showQuickSelect={false}
+                      value={infDate}
+                      onChange={(iso) => {
+                        setInfDate(iso);
+                        if (infError) setInfError('');
+                      }}
+                      baghdadToday={baghdadToday}
+                      dateInputId="infikak-date"
+                    />
+                  </div>
+
+                  <div className="sm:col-span-5">
+                    <label
+                      htmlFor="infikak-time"
+                      className="mb-1.5 block text-[15px] font-bold text-rock"
+                    >
+                      وقت الانفكاك <span className="text-danger-ink">*</span>
+                    </label>
+                    <select
+                      id="infikak-time"
+                      value={infTime}
+                      onChange={(e) =>
+                        setInfTime(e.target.value === 'ق.ظ' ? 'ق.ظ' : 'ب.ظ')
+                      }
+                      className="h-12 w-full rounded-xl border border-line bg-surface px-4 text-[16px] font-bold text-ink focus:border-accent focus:outline-none"
+                    >
+                      <option value="ب.ظ">ب.ظ</option>
+                      <option value="ق.ظ">ق.ظ</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-3 pt-2">
+                  <button
+                    type="button"
+                    onClick={handleGenerateInfikak}
+                    className="btn-execute-3d flex h-12 flex-1 items-center justify-center gap-2.5 px-6 text-[17px] font-bold"
+                  >
+                    <CheckCircle2 className="h-6 w-6" strokeWidth={2.2} />
+                    <span>إنشاء كتاب الانفكاك</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleClearInfikak}
+                    title="مسح حقول الانفكاك"
+                    aria-label="مسح حقول الانفكاك"
+                    className="clear-btn-3d flex h-12 items-center justify-center gap-2 px-5 text-[15.5px] font-bold"
+                  >
+                    <Trash2 className="h-5 w-5" />
+                    <span>مسح</span>
+                  </button>
+                </div>
+              </section>
+
+              {/* الانفكاك Directly-Editable Output Rectangle */}
+              <section
+                aria-label="نص كتاب الانفكاك"
+                className="rect-surface-3d rect-frame-corrected flex min-h-[380px] flex-col overflow-hidden"
+              >
+                <div className="no-print flex items-center justify-between gap-3 border-b border-line bg-accent-soft px-6 py-4 sm:px-8">
+                  <div className="flex items-center gap-3.5">
+                    <span className="icon-badge flex h-11 w-11 items-center justify-center rounded-xl">
+                      <FileText className="h-6 w-6" strokeWidth={2.05} />
+                    </span>
+                    <h2 className="text-[21px] font-bold text-rock sm:text-[23px]">
+                      نص كتاب الانفكاك
+                    </h2>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => handleCopy('infikak', infOutputText)}
+                    disabled={!infOutputText.trim()}
+                    title="نسخ كتاب الانفكاك"
+                    aria-label="نسخ كتاب الانفكاك"
+                    className="icon-btn-tactile flex h-12 w-12 items-center justify-center rounded-xl disabled:cursor-not-allowed disabled:opacity-30"
+                  >
+                    {copiedTarget === 'infikak' ? (
+                      <Check className="h-6 w-6 text-accent" strokeWidth={2.4} />
+                    ) : (
+                      <Copy className="h-6 w-6" strokeWidth={1.95} />
+                    )}
+                  </button>
+                </div>
+
+                <textarea
+                  id="infikak-output-area"
+                  dir="rtl"
+                  value={infOutputText}
+                  onChange={(e) => setInfOutputText(e.target.value)}
+                  placeholder="أكمل البيانات ثم اضغط «إنشاء كتاب الانفكاك» ليظهر النص النهائي هنا جاهزاً للتعديل والنسخ..."
+                  aria-label="نص كتاب الانفكاك النهائي"
+                  className={`min-h-[300px] flex-1 resize-y bg-transparent text-ink placeholder:text-ink-muted/55 focus:outline-none ${MAIN_TEXT_METRICS}`}
+                />
+              </section>
+            </div>
+          )}
         </div>
       ) : workspaceTask === 'daily_position' ? (
         <div className="flex w-full flex-col gap-6">

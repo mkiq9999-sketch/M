@@ -933,19 +933,22 @@ export function retrieveTemplatesForRequest(
       const qualityBonus =
         (item.out.includes('الرقم الوظيفي') ? 0.08 : 0) +
         (item.out.length >= 100 && item.out.length <= 1400 ? 0.05 : 0) +
-        (/^(يرجى التفضل|إشارةً? إلى|إلحاقاً|نرفق لكم|نود إعلامكم|نظراً|تقرر|باشر)/.test(item.out.trim()) ? 0.05 : 0) +
+        (/^(يرجى التفضل|إشارةً? إلى|إلحاقاً|نرفق لكم|نود إعلامكم|نظراً|تقرر|باشر|انفك)/.test(item.out.trim()) ? 0.05 : 0) +
         // For daily report ("موقف يومي") strongly boost examples containing numbered items or بيان الموقف
         (qtype === 'موقف يومي' && (item.type === 'موقف يومي' || item.cat === 'المواقف') ? 0.45 : 0) +
         // For dispatch, prefer examples mentioning محافظة / يوم واحد / الرقم الوظيفي
         (qtype === 'إيفاد' && item.out.includes('إصدار أمر إداري بإيفاد') ? 0.14 : 0) +
         // For مباشرة, prefer actual مباشرة letters (not تمديد إجازة or unrelated)
         (qtype === 'مباشرة' && item.out.includes('باشر') ? 0.18 : 0) +
+        // For انفكاك, prefer actual انفكاك letters
+        (qtype === 'انفكاك' && item.out.includes('انفك') ? 0.18 : 0) +
         // For مكافأة/صرف, prefer letters mentioning صرف مكافأة / دينار
         (qtype === 'مكافأة' && item.out.includes('صرف مكاف') ? 0.18 : 0);
 
       // Penalize mismatched templates when a clear type was detected
       const mismatchPenalty =
-        qtype !== 'عام' && qtype === 'مباشرة' && !item.out.includes('باشر') ? -0.15 : 0;
+        (qtype !== 'عام' && qtype === 'مباشرة' && !item.out.includes('باشر') ? -0.15 : 0) +
+        (qtype !== 'عام' && qtype === 'انفكاك' && !item.out.includes('انفك') ? -0.15 : 0);
 
       const score =
         dot +
