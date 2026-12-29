@@ -12,12 +12,14 @@ import {
 } from './server/config.ts';
 import { getDb } from './server/db.ts';
 import { startDailyBackupScheduler } from './server/dbBackup.ts';
+import { checkExternalBinaries } from './server/outgoingExtractor.ts';
 import {
   buildHelmetMiddleware,
   securityHeadersMiddleware,
 } from './server/middleware.ts';
 import { createAuthRouter } from './server/routes/auth.ts';
 import { createGenerateRouter } from './server/routes/generate.ts';
+import { createKnowledgeRouter } from './server/routes/knowledge.ts';
 import { createLettersRouter } from './server/routes/letters.ts';
 import { createTemplatesRouter } from './server/routes/templates.ts';
 import { createUserDataRouter } from './server/routes/userData.ts';
@@ -70,6 +72,7 @@ export function createApp(opts?: { ownerEnvConfiguredAtStartup?: boolean }) {
   app.use('/api/generated-letters', createLettersRouter());
   app.use('/api/vehicles', createVehiclesRouter());
   app.use('/api/generate', createGenerateRouter());
+  app.use('/api/knowledge', createKnowledgeRouter());
   app.use('/api', createUserDataRouter());
 
   return app;
@@ -90,6 +93,7 @@ async function start() {
   }
 
   startDailyBackupScheduler();
+  void checkExternalBinaries(true);
 
   const app = createApp({ ownerEnvConfiguredAtStartup });
 

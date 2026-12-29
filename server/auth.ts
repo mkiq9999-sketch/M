@@ -99,6 +99,8 @@ function pruneBucket(bucket: RateBucket, now: number, windowMs: number): void {
   }
 }
 
+const LOGIN_MAX_ATTEMPTS_PER_USER = 10;
+
 export function checkLoginRateLimit(
   req: Request,
   username: string,
@@ -108,9 +110,11 @@ export function checkLoginRateLimit(
   const normUser = username.trim().toLowerCase().slice(0, 64);
   const pairKey = `${ip}::${normUser}`;
   const ipKey = `ip::${ip}`;
+  const userKey = `user::${normUser}`;
 
   const pairBucket = loginAttemptsByKey.get(pairKey);
   const ipBucket = loginAttemptsByKey.get(ipKey);
+  const userBucket = normUser ? loginAttemptsByKey.get(userKey) : undefined;
 
   let blockedUntil = 0;
   if (pairBucket && pairBucket.blockedUntil > now) {
@@ -118,6 +122,9 @@ export function checkLoginRateLimit(
   }
   if (ipBucket && ipBucket.blockedUntil > now) {
     blockedUntil = Math.max(blockedUntil, ipBucket.blockedUntil);
+  }
+  if (userBucket && userBucket.blockedUntil > now) {
+    blockedUntil = Math.max(blockedUntil, userBucket.blockedUntil);
   }
 
   if (blockedUntil > now) {
@@ -135,6 +142,7 @@ export function recordLoginFailure(req: Request, username: string): void {
   const normUser = username.trim().toLowerCase().slice(0, 64);
   const pairKey = `${ip}::${normUser}`;
   const ipKey = `ip::${ip}`;
+  const userKey = `user::${normUser}`;
 
   const update = (key: string, maxAttempts: number) => {
     let bucket = loginAttemptsByKey.get(key);
@@ -151,6 +159,7 @@ export function recordLoginFailure(req: Request, username: string): void {
 
   update(pairKey, LOGIN_MAX_ATTEMPTS_PER_PAIR);
   update(ipKey, LOGIN_MAX_ATTEMPTS_PER_IP);
+  if (normUser) update(userKey, LOGIN_MAX_ATTEMPTS_PER_USER);
 
   if (loginAttemptsByKey.size > 5000) {
     for (const [k, b] of loginAttemptsByKey) {
@@ -166,6 +175,7 @@ export function resetLoginFailures(req: Request, username: string): void {
   const ip = getClientIp(req);
   const normUser = username.trim().toLowerCase().slice(0, 64);
   loginAttemptsByKey.delete(`${ip}::${normUser}`);
+  if (normUser) loginAttemptsByKey.delete(`user::${normUser}`);
 }
 
 export function checkSetupRateLimit(req: Request): {
@@ -699,9 +709,9 @@ export function createSession(user: StoredUser): string {
   const token = crypto.randomBytes(32).toString('hex');
   const tokenHash = hashToken(token);
 
-  withTransaction((db) => {
-    db.prepare(`DELETE FROM sessions WHERE expires_at <= ?`).run(now);
+  pruneExpiredSessions(now);
 
+  withTransaction((db) => {
     const active = db
       .prepare(
         `SELECT token_hash FROM sessions

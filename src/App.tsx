@@ -53,7 +53,6 @@ import { UsageLogView } from './components/UsageLogView';
 import { TemplatesView } from './components/TemplatesView';
 import { KnowledgeView } from './components/KnowledgeView';
 import { SettingsView } from './components/SettingsView';
-import { ThemeCustomizerView } from './components/ThemeCustomizerView';
 import { LockScreen } from './components/LockScreen';
 import { OfflineBanner } from './components/OfflineBanner';
 import { LeavesView } from './components/LeavesView';
@@ -623,16 +622,6 @@ export default function App() {
     setStaffSectionTarget('vehicles');
     setStaffSectionNonce((n) => n + 1);
     setActiveView('staff');
-  }
-
-  function handleResetChat() {
-    setChatHistory([]);
-    setOriginalText('');
-    setCorrectedText('');
-    setSummaryText('');
-    setIsGeneralQuestion(false);
-    setError('');
-    setActiveView('compose');
   }
 
   // Memory v2: Pending suggestions, conflict detection, active/disabled/superseded rules
@@ -1283,6 +1272,7 @@ export default function App() {
 
           {activeView === 'templates' && (
             <TemplatesView
+              authHeaders={authHeaders}
               onUseTemplate={(promptText) => {
                 setOriginalText(promptText);
                 setCorrectedText('');

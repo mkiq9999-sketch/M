@@ -39,6 +39,49 @@ const ALLOWED_EXTENSIONS = new Set([
 
 let cachedOcrWorker: Promise<TesseractWorker> | null = null;
 
+export interface ExternalBinariesStatus {
+  convert: boolean;
+  gs: boolean;
+  missing: string[];
+  checkedAt: string;
+}
+
+let cachedBinariesStatus: ExternalBinariesStatus | null = null;
+
+async function hasBinary(bin: string): Promise<boolean> {
+  try {
+    await execFileAsync(bin, ['--version'], { timeout: 5_000, maxBuffer: 256 * 1024 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function checkExternalBinaries(force = false): Promise<ExternalBinariesStatus> {
+  if (cachedBinariesStatus && !force) return cachedBinariesStatus;
+  const [convertOk, gsOk] = await Promise.all([hasBinary('convert'), hasBinary('gs')]);
+  const missing: string[] = [];
+  if (!convertOk) missing.push('convert (ImageMagick)');
+  if (!gsOk) missing.push('gs (Ghostscript)');
+  cachedBinariesStatus = {
+    convert: convertOk,
+    gs: gsOk,
+    missing,
+    checkedAt: new Date().toISOString(),
+  };
+  if (missing.length > 0) {
+    console.warn(
+      `[outgoingExtractor] Missing external binary(ies): ${missing.join(', ')}. POST /api/outgoing/analyze will return 503.`,
+    );
+  }
+  return cachedBinariesStatus;
+}
+
+export function getMissingOutgoingBinariesMessage(status: ExternalBinariesStatus): string | null {
+  if (status.missing.length === 0) return null;
+  return `خدمة تحليل الكتب الصادرة غير متاحة مؤقتاً لأن الأداة المطلوبة غير مثبّتة على الخادم: ${status.missing.join('، ')}.`;
+}
+
 async function getOfflineArabicWorker(): Promise<TesseractWorker> {
   if (!fs.existsSync(LOCAL_ARA_FILE)) {
     throw new Error('ملفات اللغة العربية المحلية للتعرف الضوئي (ara.traineddata.gz) غير متوفرة على الخادم.');
@@ -50,6 +93,14 @@ async function getOfflineArabicWorker(): Promise<TesseractWorker> {
       gzip: true,
       logger: () => {
         // Silence noisy stdout progress logs
+      },
+      errorHandler: (err) => {
+        // Prevent tesseract.js from throwing an uncaughtException inside onMessage;
+        // the pending recognize() promise is already rejected by the worker.
+        console.warn(
+          '[outgoingExtractor] OCR worker rejected:',
+          err instanceof Error ? err.message : String(err),
+        );
       },
     }).catch((err) => {
       cachedOcrWorker = null;

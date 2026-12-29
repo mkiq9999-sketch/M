@@ -1,20 +1,43 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Search, Copy, Check, Filter } from 'lucide-react';
-import { EXAMPLES, PATTERNS } from '../data/knowledgeBase';
+import type { ExampleItem } from '../types';
 import { copyToClipboard } from '../lib/letterParser';
 
 interface TemplatesViewProps {
   onUseTemplate: (promptText: string) => void;
+  authHeaders?: (includeJson?: boolean) => Record<string, string>;
 }
 
-export function TemplatesView({ onUseTemplate }: TemplatesViewProps) {
+export function TemplatesView({ onUseTemplate, authHeaders }: TemplatesViewProps) {
   const [search, setSearch] = useState('');
   const [selectedCat, setSelectedCat] = useState<string>('الكل');
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [patternCategories, setPatternCategories] = useState<string[]>([]);
+  const [templates, setTemplates] = useState<ExampleItem[]>([]);
 
-  const categories = ['الكل', ...Object.keys(PATTERNS)];
+  useEffect(() => {
+    let active = true;
+    const headers = authHeaders ? authHeaders(false) : {};
+    fetch('/api/knowledge/examples', { cache: 'no-store', headers })
+      .then((res) => (res.ok ? res.json() : null))
+      .then(
+        (
+          data: { categories?: string[]; examples?: ExampleItem[] } | null,
+        ) => {
+          if (!active || !data) return;
+          if (Array.isArray(data.categories)) setPatternCategories(data.categories);
+          if (Array.isArray(data.examples)) setTemplates(data.examples);
+        },
+      )
+      .catch(() => {
+        // Keep empty list safely on network failure
+      });
+    return () => {
+      active = false;
+    };
+  }, [authHeaders]);
 
-  const templates = EXAMPLES.filter((e) => e.out && e.out.length > 40).slice(0, 100);
+  const categories = ['الكل', ...patternCategories];
 
   const filtered = templates.filter((t) => {
     if (selectedCat !== 'الكل' && t.cat !== selectedCat) return false;

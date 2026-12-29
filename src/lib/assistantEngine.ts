@@ -718,7 +718,8 @@ export function parseStaffDirectory(rawNames: string): StaffEntry[] {
     const employeeId = (parts[1] ?? '').trim();
     const status =
       parts.slice(2).join(' | ').trim() || (employeeId ? 'مؤكد' : 'غير محدد');
-    const needsReview = status !== 'مؤكد';
+    const hasTruncatedToken = name.includes('اللـ') || name.includes('الـ...');
+    const needsReview = status !== 'مؤكد' || hasTruncatedToken || !employeeId;
     entries.push({
       lineIndex: idx,
       name,
@@ -1097,6 +1098,18 @@ export function resolveStaffMentions(
     };
   }
 
+  // Detect any duplicate non-empty employee IDs across the directory
+  const idCounts = new Map<string, number>();
+  for (const entry of entries) {
+    const id = entry.employeeId.trim();
+    if (!id) continue;
+    idCounts.set(id, (idCounts.get(id) ?? 0) + 1);
+  }
+  const duplicateEmployeeIds = new Set<string>();
+  for (const [id, count] of idCounts.entries()) {
+    if (count > 1) duplicateEmployeeIds.add(id);
+  }
+
   const parsedEntries = entries.map((entry) => ({
     entry,
     tokens: normalizeStaffTokens(entry.name),
@@ -1136,7 +1149,61 @@ export function resolveStaffMentions(
         continue;
       }
 
-      // Skip windows that are all numbers
+      // For single numeric token, match exact employee IDs (respecting duplicate/status/truncation guards)
+      if (winLen === 1 && /^\d{2,7}$/.test(windowTokens[0])) {
+        const idToken = windowTokens[0];
+        const prevNorm = i > 0 ? spans[i - 1].norm : '';
+        const prev2Norm = i > 1 ? spans[i - 2].norm : '';
+        const nextNorm = i + 1 < spans.length ? spans[i + 1].norm : '';
+        const looksLikeAmount = /^(دينار|الف|ألف|مليون|دولار)$/.test(nextNorm);
+        const looksLikeBookOrDate = /^(كتاب|ذي|العدد|عدد|سنه|سنة|عام|تاريخ|بتاريخ|يوم|شهر|\/)$/.test(prevNorm) ||
+          /^(كتاب|ذي|العدد)$/.test(prev2Norm) ||
+          /\//.test(text.slice(Math.max(0, spans[i].start - 2), Math.min(text.length, spans[i].end + 2)));
+        const hasIdContext = /^(الوظيفي|الرقم|رقم)$/.test(prevNorm) || /^(الرقم|رقم)$/.test(prev2Norm);
+        if (!looksLikeAmount && !looksLikeBookOrDate) {
+          const idMatches = entries.filter((e) => e.employeeId.trim() === idToken);
+          if (idMatches.length > 0 && (hasIdContext || idToken.length >= 4)) {
+            const isDup = duplicateEmployeeIds.has(idToken) || idMatches.length > 1;
+            const entry = idMatches[0];
+            const isTruncated = entry.name.includes('اللـ') || entry.name.includes('الـ...');
+            const mustReview =
+              isDup || isTruncated || entry.status !== 'مؤكد' || entry.needsReview;
+            if (!isDup && !mustReview) {
+              usedIndices.add(i);
+              const effTitle = getEffectiveTitle('', entry.name);
+              const displayName = formatNameForDisplay(entry.name);
+              matches.push({
+                queryPhrase: spans[i].raw,
+                explicitTitle: '',
+                preferredTitle: effTitle.title,
+                hasRoleTitle: effTitle.hasRoleTitle,
+                status: 'confirmed',
+                matched: entry,
+                candidates: idMatches,
+                formattedInline: `${effTitle.title} (${displayName} / الرقم الوظيفي (${entry.employeeId}))`,
+              });
+              continue;
+            }
+            if (isDup || mustReview) {
+              usedIndices.add(i);
+              const effTitle = getEffectiveTitle('', entry.name);
+              matches.push({
+                queryPhrase: spans[i].raw,
+                explicitTitle: '',
+                preferredTitle: effTitle.title,
+                hasRoleTitle: effTitle.hasRoleTitle,
+                status: 'ambiguous',
+                matched: idMatches.length === 1 ? entry : undefined,
+                candidates: idMatches,
+              });
+              continue;
+            }
+          }
+        }
+        continue;
+      }
+
+      // Skip multi-token windows that are all numbers
       if (windowTokens.every((t) => /^\d+$/.test(t))) continue;
 
       // For 1-token window, require it to NOT be a generic preposition/stopword, and length >= 3
@@ -1205,7 +1272,18 @@ export function resolveStaffMentions(
         const entry = uniqueCandidates[0];
         const effTitle = getEffectiveTitle(explicitTitle, entry.name);
         const displayName = formatNameForDisplay(entry.name);
-        if (entry.status !== 'مؤكد' || entry.needsReview) {
+        const isDuplicateId =
+          Boolean(entry.employeeId.trim()) &&
+          duplicateEmployeeIds.has(entry.employeeId.trim());
+        const isTruncated =
+          entry.name.includes('اللـ') || entry.name.includes('الـ...');
+        if (
+          entry.status !== 'مؤكد' ||
+          entry.needsReview ||
+          isDuplicateId ||
+          isTruncated ||
+          !entry.employeeId.trim()
+        ) {
           matches.push({
             queryPhrase: rawPhrase,
             explicitTitle,
@@ -2091,7 +2169,7 @@ export function buildUnifiedTaskInstructions(
   } = {},
 ): string {
   const { internalTask } = classification;
-  const { previousLetter = '', thread, positionScope = null } = params;
+  const { previousLetter = '', thread } = params;
 
   if (internalTask === 'fix') {
     return `

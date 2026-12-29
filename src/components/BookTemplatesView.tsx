@@ -36,7 +36,6 @@ import type {
 } from '../types';
 import { BOOK_TEMPLATE_DEFAULT_CATEGORIES } from '../types';
 import { copyToClipboard } from '../lib/letterParser';
-import { formatCalendarDate, getCalendarWeekday, parseIsoCalendarDate } from '../lib/baghdadTime';
 import { normAr, parseStaffList } from '../lib/retrieval';
 import {
   FIELD_TYPE_LABELS,
@@ -98,13 +97,6 @@ function makeEmptyField(order: number): TemplateField {
     required: false,
     placeholder: '',
   };
-}
-
-function formatDateBadge(raw: string): string {
-  const parsed = parseIsoCalendarDate(raw);
-  if (!parsed) return '';
-  const { weekdayName } = getCalendarWeekday(parsed.year, parsed.month, parsed.day);
-  return `${weekdayName} — ${formatCalendarDate(parsed.year, parsed.month, parsed.day)}`;
 }
 
 function formatBaghdadTimestamp(iso: string): string {

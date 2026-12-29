@@ -2,8 +2,11 @@ import express, { Router } from 'express';
 import type { MemoryStore } from '../../src/types.ts';
 import { getAuthUser, requireAuth, requirePermission } from '../auth.ts';
 import { BODY_LIMITS } from '../config.ts';
+import { outgoingRateLimiter } from '../middleware.ts';
 import {
+  checkExternalBinaries,
   extractAndAnalyzeOutgoingDocument,
+  getMissingOutgoingBinariesMessage,
   MAX_OUTGOING_FILE_BYTES,
 } from '../outgoingExtractor.ts';
 import { hasPermission } from '../permissions.ts';
@@ -28,6 +31,7 @@ import {
 import { rejectOwnerTampering } from './shared.ts';
 
 const uploadJsonParser = express.json({ limit: BODY_LIMITS.upload });
+const activeOutgoingByUser = new Set<string>();
 
 export function createUserDataRouter(): Router {
   const router = Router();
@@ -131,47 +135,71 @@ export function createUserDataRouter(): Router {
   });
 
   // Local Outgoing Action («عمل صادر») — ZERO AI, ZERO External APIs
-  router.post('/outgoing/analyze', uploadJsonParser, requireAuth, async (req, res) => {
-    try {
+  router.post(
+    '/outgoing/analyze',
+    requireAuth,
+    requirePermission('generate:create'),
+    outgoingRateLimiter,
+    uploadJsonParser,
+    async (req, res) => {
       const authUser = getAuthUser(req)!;
       if (rejectOwnerTampering(req, res, authUser)) return;
 
-      const body = (req.body ?? {}) as Record<string, unknown>;
-      const fileName =
-        typeof body.fileName === 'string' ? body.fileName.trim().slice(0, 180) : '';
-      const dataBase64 =
-        typeof body.dataBase64 === 'string' ? body.dataBase64.trim() : '';
-
-      if (!fileName || !dataBase64) {
-        res.status(400).json({ error: 'يرجى إرفاق ملف الكتاب أولاً.' });
+      const binaries = await checkExternalBinaries();
+      const missingMsg = getMissingOutgoingBinariesMessage(binaries);
+      if (missingMsg) {
+        res.status(503).json({ error: missingMsg });
         return;
       }
 
-      const cleanedBase64 = dataBase64.includes(',')
-        ? dataBase64.slice(dataBase64.indexOf(',') + 1)
-        : dataBase64;
-      const buffer = Buffer.from(cleanedBase64, 'base64');
-
-      if (buffer.length === 0) {
-        res.status(400).json({ error: 'تعذّر قراءة بيانات الملف المرفق.' });
-        return;
-      }
-      if (buffer.length > MAX_OUTGOING_FILE_BYTES) {
-        res.status(413).json({ error: 'حجم الملف يتجاوز الحد المسموح به (15 ميجابايت).' });
+      if (activeOutgoingByUser.has(authUser.userId)) {
+        res.status(429).json({
+          error: 'جاري تحليل ملف آخر حالياً لهذا الحساب. يرجى الانتظار حتى اكتمال التحليل ثم إعادة المحاولة.',
+        });
         return;
       }
 
-      const analysis = await extractAndAnalyzeOutgoingDocument(fileName, buffer);
-      res.json({ ok: true, analysis });
-    } catch (err) {
-      const message =
-        err instanceof Error && err.message
-          ? err.message
-          : 'تعذّر تحليل الملف محلياً.';
-      console.error('[outgoing/analyze error]', message);
-      res.status(400).json({ error: message });
-    }
-  });
+      activeOutgoingByUser.add(authUser.userId);
+      try {
+        const body = (req.body ?? {}) as Record<string, unknown>;
+        const fileName =
+          typeof body.fileName === 'string' ? body.fileName.trim().slice(0, 180) : '';
+        const dataBase64 =
+          typeof body.dataBase64 === 'string' ? body.dataBase64.trim() : '';
+
+        if (!fileName || !dataBase64) {
+          res.status(400).json({ error: 'يرجى إرفاق ملف الكتاب أولاً.' });
+          return;
+        }
+
+        const cleanedBase64 = dataBase64.includes(',')
+          ? dataBase64.slice(dataBase64.indexOf(',') + 1)
+          : dataBase64;
+        const buffer = Buffer.from(cleanedBase64, 'base64');
+
+        if (buffer.length === 0) {
+          res.status(400).json({ error: 'تعذّر قراءة بيانات الملف المرفق.' });
+          return;
+        }
+        if (buffer.length > MAX_OUTGOING_FILE_BYTES) {
+          res.status(413).json({ error: 'حجم الملف يتجاوز الحد المسموح به (15 ميجابايت).' });
+          return;
+        }
+
+        const analysis = await extractAndAnalyzeOutgoingDocument(fileName, buffer);
+        res.json({ ok: true, analysis });
+      } catch (err) {
+        const message =
+          err instanceof Error && err.message
+            ? err.message
+            : 'تعذّر تحليل الملف محلياً.';
+        console.error('[outgoing/analyze error]', message);
+        res.status(400).json({ error: message });
+      } finally {
+        activeOutgoingByUser.delete(authUser.userId);
+      }
+    },
+  );
 
   // Staff directory & per-user private supplement routes
   router.get('/staff-directory', requireAuth, requirePermission('staff:read'), (req, res) => {

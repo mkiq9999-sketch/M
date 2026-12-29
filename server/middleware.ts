@@ -84,3 +84,24 @@ export const generateRateLimiter = rateLimit({
     });
   },
 });
+
+/**
+ * Rate limiter for POST /api/outgoing/analyze: 10 requests per minute per authenticated user (or IP).
+ * Mount AFTER requireAuth so req.authUser is populated.
+ */
+export const outgoingRateLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  limit: 10,
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  keyGenerator: (req) => {
+    const authUser = getAuthUser(req);
+    if (authUser?.userId) return `user:${authUser.userId}`;
+    return `ip:${ipKeyGenerator(req.ip || req.socket?.remoteAddress || 'unknown')}`;
+  },
+  handler: (_req, res) => {
+    res.status(429).json({
+      error: 'تم تجاوز الحد المسموح لطلبات تحليل الكتب الصادرة في الدقيقة. يرجى الانتظار قليلاً ثم إعادة المحاولة.',
+    });
+  },
+});

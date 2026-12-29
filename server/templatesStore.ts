@@ -371,14 +371,6 @@ function readMeta(): TemplatesMeta | null {
   }
 }
 
-function writeMeta(meta: TemplatesMeta): void {
-  const db = getDb();
-  db.prepare(
-    `INSERT OR REPLACE INTO meta (key, value, updated_at)
-     VALUES ('templates_meta', ?, ?)`,
-  ).run(JSON.stringify(meta), new Date().toISOString());
-}
-
 export function loadTemplatesStore(): TemplatesStoreData {
   try {
     const db = getDb();
@@ -557,32 +549,55 @@ export function claimLegacyTemplatesAndLetters(ownerId: string): {
   claimedTemplates: number;
   claimedLetters: number;
 } {
+  // Ensure initial defaults are seeded before running the atomic claim transaction
+  loadTemplatesStore();
   let claimedTemplates = 0;
   let claimedLetters = 0;
 
-  const store = loadTemplatesStore();
-  const nextTemplates = store.templates.map((t) => {
-    if (resolveEffectiveOwnerId(t) === LEGACY_OWNER_SENTINEL) {
-      claimedTemplates++;
-      return { ...t, ownerId, createdBy: ownerId };
-    }
-    return t;
-  });
-  if (claimedTemplates > 0) {
-    saveTemplatesStore({ ...store, templates: nextTemplates });
-  }
+  withTransaction((db) => {
+    const tplRows = db
+      .prepare(`SELECT id, data_json FROM book_templates ORDER BY sort_order ASC`)
+      .all() as unknown as Array<{ id: string; data_json: string }>;
+    const updateTpl = db.prepare(
+      `UPDATE book_templates SET data_json = ?, owner_id = ?, updated_at = ? WHERE id = ?`,
+    );
+    const now = new Date().toISOString();
 
-  const letters = loadGeneratedLetters();
-  const nextLetters = letters.map((l) => {
-    if (resolveEffectiveOwnerId(l) === LEGACY_OWNER_SENTINEL) {
-      claimedLetters++;
-      return { ...l, ownerId, createdBy: ownerId };
+    for (const row of tplRows) {
+      try {
+        const parsed = withPrivateDefaults(JSON.parse(row.data_json) as DynamicBookTemplate);
+        if (resolveEffectiveOwnerId(parsed) === LEGACY_OWNER_SENTINEL) {
+          const next = { ...parsed, ownerId, createdBy: ownerId, updatedAt: now };
+          updateTpl.run(JSON.stringify(next), ownerId, now, row.id);
+          claimedTemplates++;
+        }
+      } catch {
+        // Skip malformed row safely
+      }
     }
-    return l;
+
+    const letterRows = db
+      .prepare(`SELECT id, data_json FROM generated_letters ORDER BY sort_order ASC`)
+      .all() as unknown as Array<{ id: string; data_json: string }>;
+    const updateLetter = db.prepare(
+      `UPDATE generated_letters SET data_json = ?, owner_id = ? WHERE id = ?`,
+    );
+
+    for (const row of letterRows) {
+      try {
+        const parsed = withPrivateLetterDefaults(
+          JSON.parse(row.data_json) as GeneratedLetterRecord,
+        );
+        if (resolveEffectiveOwnerId(parsed) === LEGACY_OWNER_SENTINEL) {
+          const next = { ...parsed, ownerId, createdBy: ownerId };
+          updateLetter.run(JSON.stringify(next), ownerId, row.id);
+          claimedLetters++;
+        }
+      } catch {
+        // Skip malformed row safely
+      }
+    }
   });
-  if (claimedLetters > 0) {
-    saveGeneratedLetters(nextLetters);
-  }
 
   return { claimedTemplates, claimedLetters };
 }

@@ -1240,36 +1240,28 @@ export function analyzeOfficialLetterText(
   // Extract individual names for dual المتولي والنائب when both are present
   let mutawalliName = '';
   let deputyName = '';
-  let mutawalliHon = '';
-  let deputyHon = '';
   if (marginOwner.owner === 'المتولي والنائب') {
     if (marginOwner.mutawalliLine && marginOwner.deputyLine && marginOwner.mutawalliLine === marginOwner.deputyLine) {
       // Split same line on "و" (e.g., "هامش سماحة المتولي الشرعي فلان الفلاني (دام عزه) وجناب السيد علان العلاني (دام توفيقه)")
       const parts = marginOwner.mutawalliLine.raw.split(/\s+و(?=(?:جناب|سماحة|حضرة|السيد|النائب|نائب))/u);
       if (parts.length >= 2) {
         mutawalliName = cleanCandidateFullName(parts[0]);
-        mutawalliHon = extractExactHonorific(parts[0]);
         deputyName = cleanCandidateFullName(parts[1]);
-        deputyHon = extractExactHonorific(parts[1]);
       }
     } else {
       if (marginOwner.mutawalliLine) {
         const mExact = extractMarginOwnerDetails([marginOwner.mutawalliLine], marginOwner.mutawalliLine);
         mutawalliName = mExact.fullName;
-        mutawalliHon = mExact.honorific;
       }
       if (marginOwner.deputyLine) {
         const dExact = extractMarginOwnerDetails([marginOwner.deputyLine], marginOwner.deputyLine);
         deputyName = dExact.fullName;
-        deputyHon = dExact.honorific;
       }
     }
   } else if (marginOwner.owner === 'المتولي الشرعي') {
     mutawalliName = ownerDetails.fullName;
-    mutawalliHon = ownerDetails.honorific;
   } else if (marginOwner.owner === 'النائب') {
     deputyName = ownerDetails.fullName;
-    deputyHon = ownerDetails.honorific;
   }
 
   // Auto-apply the approved official full titles + honorifics for all 5 standard roles

@@ -250,7 +250,8 @@ export function parseStaffList(rawNames: string): StaffEntry[] {
     const name = parts[0] ?? line;
     const employeeId = parts[1] ?? '';
     const status = parts.slice(2).join(' | ') || (employeeId ? 'مؤكد' : 'غير محدد');
-    const needsReview = status !== 'مؤكد';
+    const hasTruncatedToken = name.includes('اللـ') || name.includes('الـ...');
+    const needsReview = status !== 'مؤكد' || hasTruncatedToken || !employeeId;
     entries.push({
       lineIndex: idx,
       name,

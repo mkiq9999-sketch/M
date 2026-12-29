@@ -13,8 +13,6 @@ import {
   Upload,
   ShieldCheck,
   RotateCcw,
-  Type,
-  Maximize2,
   Check,
 } from 'lucide-react';
 import type {
@@ -26,12 +24,8 @@ import type {
 } from '../types';
 import {
   ACCENT_PRESETS,
-  BG_PRESETS,
-  CARD_RADIUS_OPTIONS,
   FONT_OPTIONS,
   FONT_SIZE_OPTIONS,
-  LINE_HEIGHT_OPTIONS,
-  TEXT_PRESETS,
 } from '../lib/theme';
 
 interface SettingsViewProps {
