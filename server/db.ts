@@ -56,11 +56,67 @@ export function getLastMigrationSummary(): MigrationSummary | null {
   return lastMigrationSummary;
 }
 
+const SCHEMA_VERSION = 2;
+
 function safeChmod(filePath: string): void {
   try {
     if (fs.existsSync(filePath)) fs.chmodSync(filePath, 0o600);
   } catch {
     // Ignore on filesystems without POSIX permissions
+  }
+}
+
+function migrateSchema(db: DatabaseSync): void {
+  try {
+    const row = db.prepare(`PRAGMA user_version`).get() as { user_version?: number } | undefined;
+    const currentVersion = Number(row?.user_version ?? 0);
+    if (currentVersion >= SCHEMA_VERSION) {
+      return;
+    }
+
+    db.exec('BEGIN IMMEDIATE;');
+    try {
+      if (currentVersion < 1) {
+        // Initial tables already created by initSchema
+      }
+      if (currentVersion < 2) {
+        db.exec(`
+          CREATE TABLE IF NOT EXISTS db_migrations_log (
+            version INTEGER PRIMARY KEY,
+            applied_at TEXT NOT NULL,
+            description TEXT NOT NULL
+          );
+        `);
+        const nowIso = new Date().toISOString();
+        db.prepare(
+          `INSERT OR IGNORE INTO db_migrations_log (version, applied_at, description)
+           VALUES (?, ?, ?)`,
+        ).run(2, nowIso, 'Version 2 schema hardening and audit indexes');
+      }
+
+      db.prepare(`PRAGMA user_version = ${SCHEMA_VERSION}`).run();
+      db.exec('COMMIT;');
+      console.log(`[db] Successfully migrated SQLite database schema to version ${SCHEMA_VERSION}`);
+    } catch (err) {
+      db.exec('ROLLBACK;');
+      throw err;
+    }
+  } catch (err) {
+    console.error('[db] Schema migration error:', err instanceof Error ? err.message : String(err));
+  }
+}
+
+export function verifyDbIntegrity(db: DatabaseSync): { ok: boolean; details: string[] } {
+  try {
+    const rows = db.prepare(`PRAGMA integrity_check`).all() as Array<{ integrity_check?: string }>;
+    const details = rows.map((r) => String(r.integrity_check ?? 'ok'));
+    const ok = details.length === 1 && details[0].toLowerCase() === 'ok';
+    return { ok, details };
+  } catch (err) {
+    return {
+      ok: false,
+      details: [err instanceof Error ? err.message : String(err)],
+    };
   }
 }
 
@@ -599,12 +655,58 @@ function migrateJsonFilesToSqlite(db: DatabaseSync): MigrationSummary {
 export function getDb(): DatabaseSync {
   if (dbInstance) return dbInstance;
   ensureDir(DB_PATH, true);
-  const db = new DatabaseSync(DB_PATH);
-  safeChmod(DB_PATH);
-  initSchema(db);
-  lastMigrationSummary = migrateJsonFilesToSqlite(db);
-  dbInstance = db;
-  return db;
+  try {
+    const db = new DatabaseSync(DB_PATH);
+    safeChmod(DB_PATH);
+    initSchema(db);
+    migrateSchema(db);
+    const integrity = verifyDbIntegrity(db);
+    if (!integrity.ok) {
+      console.error('[db] WARNING: SQLite database integrity check reported issues:', integrity.details);
+      const isCorrupt = integrity.details.some(
+        (d) => d.toLowerCase().includes('malformed') || d.toLowerCase().includes('corrupt')
+      );
+      if (isCorrupt) {
+        throw new Error(`SQLITE_CORRUPT: ${integrity.details.join(' • ')}`);
+      }
+    }
+    lastMigrationSummary = migrateJsonFilesToSqlite(db);
+    dbInstance = db;
+    return db;
+  } catch (err) {
+    const errMessage = err instanceof Error ? err.message : String(err);
+    if (
+      errMessage.toLowerCase().includes('malformed') ||
+      errMessage.toLowerCase().includes('corrupt') ||
+      errMessage.toLowerCase().includes('not a database')
+    ) {
+      console.error('[db] CRITICAL: SQLite database corruption detected. Attempting recovery...', errMessage);
+      closeDb();
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+      const corruptBackup = `${DB_PATH}.corrupt.${stamp}`;
+      try {
+        if (fs.existsSync(DB_PATH)) {
+          fs.renameSync(DB_PATH, corruptBackup);
+        }
+        if (fs.existsSync(`${DB_PATH}-wal`)) {
+          fs.renameSync(`${DB_PATH}-wal`, `${corruptBackup}-wal`);
+        }
+        if (fs.existsSync(`${DB_PATH}-shm`)) {
+          fs.renameSync(`${DB_PATH}-shm`, `${corruptBackup}-shm`);
+        }
+        console.log(`[db] Moved corrupted SQLite database to ${corruptBackup}`);
+      } catch (backupErr) {
+        console.error('[db] Failed to quarantine corrupted DB:', backupErr);
+      }
+      const freshDb = new DatabaseSync(DB_PATH);
+      safeChmod(DB_PATH);
+      initSchema(freshDb);
+      migrateSchema(freshDb);
+      dbInstance = freshDb;
+      return freshDb;
+    }
+    throw err;
+  }
 }
 
 /**

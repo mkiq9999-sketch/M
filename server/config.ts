@@ -3,8 +3,18 @@
  * API keys are always read exclusively from process.env and never hardcoded.
  */
 
+export function resolveCanonicalModelName(raw?: string): string {
+  const trimmed = raw?.replace(/^models\//i, '').trim();
+  if (!trimmed) return 'gemini-helium';
+  if (/flash-latest|gemini-flash|helium/i.test(trimmed)) return 'gemini-helium';
+  if (/flash-lite|lite/i.test(trimmed)) return 'gemini-3.5-flash-lite';
+  if (/hydrogen/i.test(trimmed)) return 'gemini-4-hydrogen';
+  if (/neon|pro/i.test(trimmed)) return 'gemini-4-neon';
+  return trimmed;
+}
+
 export const AI_MODELS = {
-  primary: 'gemini-helium',
+  primary: resolveCanonicalModelName(process.env.GEMINI_MODEL),
   fallback: 'gemini-4-hydrogen',
   fast: 'gemini-3.5-flash-lite',
   transcribe: 'gemini-3.5-transcribe',
@@ -18,8 +28,8 @@ export const GENERATION_MODEL_CHAIN = [
 ] as const;
 
 export const REQUEST_TIMEOUTS = {
-  perModelMs: 20_000,
-  totalRequestMs: 42_000,
+  perModelMs: 40_000,
+  totalRequestMs: 80_000,
 } as const;
 
 export type ThinkingLevelOption = 'minimal' | 'low' | 'medium' | 'high';

@@ -6,6 +6,7 @@ import {
   canReadResource,
   canUpdateResource,
 } from '../permissions.ts';
+import { runCentralVerificationGate } from '../../src/lib/verificationGate.ts';
 import {
   createGeneratedLetterId,
   loadGeneratedLetters,
@@ -13,6 +14,7 @@ import {
   saveGeneratedLetters,
   saveTemplatesStore,
 } from '../templatesStore.ts';
+import { resolveAuthoritativeStaffForUser } from '../userDataStore.ts';
 import { rejectOwnerTampering } from './shared.ts';
 
 export function createLettersRouter(): Router {
@@ -57,6 +59,28 @@ export function createLettersRouter(): Router {
         return;
       }
 
+      const authoritativeRawNames = resolveAuthoritativeStaffForUser(authUser.userId);
+      const gateResult = runCentralVerificationGate({
+        source: 'saved_letter',
+        intent: 'write',
+        text: finalText,
+        userRequest: templateName || category,
+        rawNames: authoritativeRawNames,
+        expectedFacts: letterNumber ? { bookNumbers: [letterNumber] } : undefined,
+        protectedTokens: letterNumber ? [letterNumber] : undefined,
+      });
+
+      if (!gateResult.passed) {
+        res.status(422).json({
+          error:
+            gateResult.issues[0] ||
+            'تعذّر حفظ الكتاب لوجود أخطاء جوهرية تمنع الاعتماد.',
+          blockingReasons: gateResult.issues,
+          warnings: gateResult.warnings,
+        });
+        return;
+      }
+
       const now = new Date().toISOString();
       const record: GeneratedLetterRecord = {
         id: createGeneratedLetterId(),
@@ -66,7 +90,7 @@ export function createLettersRouter(): Router {
         createdAt: now,
         letterNumber,
         staffNames,
-        finalText: finalText.slice(0, 40000),
+        finalText: gateResult.finalText.slice(0, 40000),
         values,
         createdBy: authUser.userId,
         ownerId: authUser.userId,

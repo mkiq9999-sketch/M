@@ -1,4 +1,6 @@
-import { execFile } from 'child_process';
+import {
+  execFile,
+} from 'child_process';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -38,6 +40,7 @@ const ALLOWED_EXTENSIONS = new Set([
 ]);
 
 let cachedOcrWorker: Promise<TesseractWorker> | null = null;
+let ocrTaskMutexQueue: Promise<void> = Promise.resolve();
 
 export interface ExternalBinariesStatus {
   convert: boolean;
@@ -95,8 +98,6 @@ async function getOfflineArabicWorker(): Promise<TesseractWorker> {
         // Silence noisy stdout progress logs
       },
       errorHandler: (err) => {
-        // Prevent tesseract.js from throwing an uncaughtException inside onMessage;
-        // the pending recognize() promise is already rejected by the worker.
         console.warn(
           '[outgoingExtractor] OCR worker rejected:',
           err instanceof Error ? err.message : String(err),
@@ -138,7 +139,6 @@ export function detectFileKind(
     return { error: 'حجم الملف يتجاوز الحد المسموح به (15 ميجابايت).' };
   }
 
-  // Magic byte validation to reject spoofed extensions
   if (ext === '.pdf') {
     const header = buffer.subarray(0, 5).toString('ascii');
     if (header !== '%PDF-') {
@@ -148,55 +148,37 @@ export function detectFileKind(
   }
 
   if (ext === '.docx') {
-    const isZip =
-      buffer.length >= 4 &&
-      buffer[0] === 0x50 &&
-      buffer[1] === 0x4b &&
-      (buffer[2] === 0x03 || buffer[2] === 0x05 || buffer[2] === 0x07);
-    if (!isZip) {
-      return { error: 'الملف لا يبدو مستند Word (.docx) صالحاً.' };
+    const header = buffer.subarray(0, 4);
+    // PK\x03\x04 zip magic bytes for docx
+    if (buffer.length < 4 || header[0] !== 0x50 || header[1] !== 0x4b || header[2] !== 0x03 || header[3] !== 0x04) {
+      return { error: 'ملف Word (.docx) تالف أو غير صالح.' };
     }
     return { kind: 'docx', ext };
   }
 
-  const isPng =
-    buffer.length >= 8 &&
-    buffer[0] === 0x89 &&
-    buffer[1] === 0x50 &&
-    buffer[2] === 0x4e &&
-    buffer[3] === 0x47;
-  const isJpg =
-    buffer.length >= 3 &&
-    buffer[0] === 0xff &&
-    buffer[1] === 0xd8 &&
-    buffer[2] === 0xff;
-  const isWebp =
-    buffer.length >= 12 &&
-    buffer.subarray(0, 4).toString('ascii') === 'RIFF' &&
-    buffer.subarray(8, 12).toString('ascii') === 'WEBP';
-  const isBmp =
-    buffer.length >= 2 &&
-    buffer[0] === 0x42 &&
-    buffer[1] === 0x4d;
-  const isTiff =
-    buffer.length >= 4 &&
-    ((buffer[0] === 0x49 && buffer[1] === 0x49 && buffer[2] === 0x2a && buffer[3] === 0x00) ||
-      (buffer[0] === 0x4d && buffer[1] === 0x4d && buffer[2] === 0x00 && buffer[3] === 0x2a));
-
-  if (!isPng && !isJpg && !isWebp && !isBmp && !isTiff) {
-    return { error: 'الملف لا يبدو صورة صالحة.' };
+  // Image magic bytes check
+  if (ext === '.png' && (buffer.length < 8 || buffer[0] !== 0x89 || buffer[1] !== 0x50)) {
+    return { error: 'ملف صورة PNG تالف أو غير صالح.' };
+  }
+  if ((ext === '.jpg' || ext === '.jpeg') && (buffer.length < 3 || buffer[0] !== 0xff || buffer[1] !== 0xd8)) {
+    return { error: 'ملف صورة JPEG تالف أو غير صالح.' };
   }
 
   return { kind: 'image', ext };
 }
 
 function countMeaningfulChars(text: string): number {
-  const matches = String(text || '').match(/[\p{L}\p{N}]/gu);
-  return matches ? matches.length : 0;
+  return String(text || '').replace(/[\s\-_.,/()0-9]/g, '').length;
 }
 
 function makeTempWorkDir(): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), 'sadeed-outgoing-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sadeed-outgoing-'));
+  try {
+    fs.chmodSync(dir, 0o700);
+  } catch {
+    // Ignore on non-POSIX
+  }
+  return dir;
 }
 
 function cleanupTempWorkDir(dir: string | null): void {
@@ -204,7 +186,7 @@ function cleanupTempWorkDir(dir: string | null): void {
   try {
     fs.rmSync(dir, { recursive: true, force: true });
   } catch {
-    // Ignore cleanup errors on already-removed temp dir
+    // Ignore cleanup errors
   }
 }
 
@@ -235,71 +217,104 @@ async function preprocessImageForArabicOcr(
   return inputPath;
 }
 
+/**
+  * Serialized async FIFO mutex queue wrapping worker.recognize() across concurrent requests
+  * with automatic worker reset and termination on error.
+  */
 async function runOfflineOcrOnImageFile(
   imagePath: string,
 ): Promise<{ text: string; confidence: number }> {
-  const worker = await getOfflineArabicWorker();
-  const { data } = await worker.recognize(imagePath);
-  return {
-    text: String(data?.text || '').trim(),
-    confidence: typeof data?.confidence === 'number' ? Math.round(data.confidence) : 0,
-  };
+  let releaseQueue!: () => void;
+  const nextTaskPromise = new Promise<void>((resolve) => {
+    releaseQueue = resolve;
+  });
+  const prevQueue = ocrTaskMutexQueue;
+  ocrTaskMutexQueue = nextTaskPromise;
+
+  await prevQueue;
+
+  try {
+    const worker = await getOfflineArabicWorker();
+    const { data } = await worker.recognize(imagePath);
+    return {
+      text: String(data?.text || '').trim(),
+      confidence: typeof data?.confidence === 'number' ? Math.round(data.confidence) : 0,
+    };
+  } catch (err) {
+    // Reset cached worker so next request initializes a fresh worker instance
+    if (cachedOcrWorker) {
+      const oldWorkerPromise = cachedOcrWorker;
+      cachedOcrWorker = null;
+      try {
+        const w = await oldWorkerPromise;
+        await w.terminate();
+      } catch {
+        // Ignore termination error on broken worker
+      }
+    }
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new Error(`فشل التعرف الضوئي (OCR) محلياً: ${msg}`);
+  } finally {
+    releaseQueue();
+  }
 }
 
 async function extractPdfTextPages(
   buffer: Buffer,
 ): Promise<{ pages: ExtractedPageText[]; totalPages: number }> {
-  // Dynamic import keeps legacy build cleanly typed in Node ESM
-  const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
-  const loadingTask = pdfjs.getDocument({
-    data: new Uint8Array(buffer),
-    useSystemFonts: true,
-    disableFontFace: true,
-    verbosity: 0,
-  });
-
-  const pdfDoc = await loadingTask.promise;
   try {
-    const totalPages = Math.min(pdfDoc.numPages, MAX_PDF_PAGES);
-    const pages: ExtractedPageText[] = [];
+    const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
+    const loadingTask = pdfjs.getDocument({
+      data: new Uint8Array(buffer),
+      useSystemFonts: true,
+      disableFontFace: true,
+      verbosity: 0,
+    });
 
-    for (let pageNum = 1; pageNum <= totalPages; pageNum++) {
-      const page = await pdfDoc.getPage(pageNum);
-      const textContent = await page.getTextContent();
+    const pdfDoc = await loadingTask.promise;
+    try {
+      const totalPages = Math.min(pdfDoc.numPages, MAX_PDF_PAGES);
+      const pages: ExtractedPageText[] = [];
 
-      // Reconstruct reading order by grouping text items sharing the same Y baseline
-      const rows = new Map<number, Array<{ x: number; str: string }>>();
-      for (const rawItem of textContent.items) {
-        const item = rawItem as { str?: string; transform?: number[] };
-        if (!item || typeof item.str !== 'string') continue;
-        const cleanStr = item.str.trim();
-        if (!cleanStr) continue;
-        const x = Array.isArray(item.transform) ? item.transform[4] : 0;
-        const y = Array.isArray(item.transform) ? Math.round(item.transform[5] / 4) * 4 : 0;
-        if (!rows.has(y)) rows.set(y, []);
-        rows.get(y)!.push({ x, str: cleanStr });
+      for (let pageNum = 1; pageNum <= totalPages; pageNum++) {
+        const page = await pdfDoc.getPage(pageNum);
+        const textContent = await page.getTextContent();
+
+        const rows = new Map<number, Array<{ x: number; str: string }>>();
+        for (const rawItem of textContent.items) {
+          const item = rawItem as { str?: string; transform?: number[] };
+          if (!item || typeof item.str !== 'string') continue;
+          const cleanStr = item.str.trim();
+          if (!cleanStr) continue;
+          const x = Array.isArray(item.transform) ? item.transform[4] : 0;
+          const y = Array.isArray(item.transform) ? Math.round(item.transform[5] / 4) * 4 : 0;
+          if (!rows.has(y)) rows.set(y, []);
+          rows.get(y)!.push({ x, str: cleanStr });
+        }
+
+        const sortedRows = Array.from(rows.entries()).sort((a, b) => b[0] - a[0]);
+        const lineTexts = sortedRows.map(([, cells]) => {
+          const hasArabic = cells.some((c) => /[\u0600-\u06FF]/.test(c.str));
+          const ordered = cells
+            .slice()
+            .sort((a, b) => (hasArabic ? b.x - a.x : a.x - b.x));
+          return ordered.map((c) => c.str).join(' ');
+        });
+
+        pages.push({
+          pageNumber: pageNum,
+          text: lineTexts.join('\n').trim(),
+          method: 'text',
+        });
       }
 
-      const sortedRows = Array.from(rows.entries()).sort((a, b) => b[0] - a[0]);
-      const lineTexts = sortedRows.map(([, cells]) => {
-        // Right-to-left line reconstruction for Arabic documents
-        const hasArabic = cells.some((c) => /[\u0600-\u06FF]/.test(c.str));
-        const ordered = cells
-          .slice()
-          .sort((a, b) => (hasArabic ? b.x - a.x : a.x - b.x));
-        return ordered.map((c) => c.str).join(' ');
-      });
-
-      pages.push({
-        pageNumber: pageNum,
-        text: lineTexts.join('\n').trim(),
-        method: 'text',
-      });
+      return { pages, totalPages: pdfDoc.numPages };
+    } finally {
+      await loadingTask.destroy();
     }
-
-    return { pages, totalPages: pdfDoc.numPages };
-  } finally {
-    await loadingTask.destroy();
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new Error(`تعذّر قراءة ملف PDF: ${msg}`);
   }
 }
 
@@ -308,27 +323,29 @@ async function rasterizePdfPageToPng(
   pageNumber: number,
   outPngPath: string,
 ): Promise<void> {
-  await execFileAsync(
-    'gs',
-    [
-      '-dSAFER',
-      '-dBATCH',
-      '-dNOPAUSE',
-      '-dQUIET',
-      '-sDEVICE=pnggray',
-      '-r220',
-      `-dFirstPage=${pageNumber}`,
-      `-dLastPage=${pageNumber}`,
-      `-sOutputFile=${outPngPath}`,
-      pdfPath,
-    ],
-    { timeout: 30_000, maxBuffer: 4 * 1024 * 1024 },
-  );
+  try {
+    await execFileAsync(
+      'gs',
+      [
+        '-dSAFER',
+        '-dBATCH',
+        '-dNOPAUSE',
+        '-dQUIET',
+        '-sDEVICE=pnggray',
+        '-r220',
+        `-dFirstPage=${pageNumber}`,
+        `-dLastPage=${pageNumber}`,
+        `-sOutputFile=${outPngPath}`,
+        pdfPath,
+      ],
+      { timeout: 30_000, maxBuffer: 4 * 1024 * 1024 },
+    );
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new Error(`تعذّر تحويل صفحة PDF رقم (${pageNumber}) إلى صورة عبر Ghostscript: ${msg}`);
+  }
 }
 
-/**
- * Fully local, zero-AI, zero-network document text extraction & analysis.
- */
 export async function extractAndAnalyzeOutgoingDocument(
   fileName: string,
   buffer: Buffer,
@@ -344,10 +361,15 @@ export async function extractAndAnalyzeOutgoingDocument(
 
   try {
     if (kindInfo.kind === 'docx') {
-      const extracted = await mammoth.extractRawText({ buffer });
-      const text = String(extracted.value || '').trim();
-      const pages: ExtractedPageText[] = [{ pageNumber: 1, text, method: 'text' }];
-      return analyzeOfficialLetterText(pages, safeName, 'docx_text', Date.now() - startMs);
+      try {
+        const extracted = await mammoth.extractRawText({ buffer });
+        const text = String(extracted.value || '').trim();
+        const pages: ExtractedPageText[] = [{ pageNumber: 1, text, method: 'text' }];
+        return analyzeOfficialLetterText(pages, safeName, 'docx_text', Date.now() - startMs);
+      } catch (docxErr) {
+        const msg = docxErr instanceof Error ? docxErr.message : String(docxErr);
+        throw new Error(`تعذّر استخراج النص من ملف Word (.docx): ${msg}`);
+      }
     }
 
     if (kindInfo.kind === 'image') {
@@ -369,7 +391,6 @@ export async function extractAndAnalyzeOutgoingDocument(
       return analyzeOfficialLetterText(pages, safeName, 'image_ocr', Date.now() - startMs);
     }
 
-    // PDF: first extract embedded text directly, then run local OCR ONLY on scanned/empty pages
     const { pages: textPages, totalPages } = await extractPdfTextPages(buffer);
     const scannedPageIndices: number[] = [];
 
@@ -383,7 +404,6 @@ export async function extractAndAnalyzeOutgoingDocument(
       return analyzeOfficialLetterText(textPages, safeName, 'pdf_text', Date.now() - startMs);
     }
 
-    // Rasterize scanned pages locally via Ghostscript and OCR them with offline Arabic traineddata
     tempDir = makeTempWorkDir();
     const pdfPath = path.join(tempDir, 'input.pdf');
     fs.writeFileSync(pdfPath, buffer, { mode: 0o600 });

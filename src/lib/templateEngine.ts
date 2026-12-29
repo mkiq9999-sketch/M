@@ -20,6 +20,7 @@ import {
   proofreadFreeTextField,
   proofreadGeneratedLetter,
 } from './arabicProofreader.ts';
+import { runCentralVerificationGate } from './verificationGate.ts';
 import {
   arabicWordsToNumber,
   buildInlineCurrencyWords,
@@ -128,7 +129,8 @@ export function resolveStaffSelection(
   const exactName = staffEntries.find((e) => normAr(e.name) === norm);
   if (exactName) return exactName;
 
-  if (byIdMatches.length > 0) return byIdMatches[0];
+  if (byIdMatches.length > 1) return null;
+  if (byIdMatches.length === 1) return byIdMatches[0];
   return null;
 }
 
@@ -648,15 +650,42 @@ export function renderDynamicTemplate(params: {
 
   // Unified proofreading & sensitive-data safety verification after merging all fields
   const verifiedOutput = proofreadGeneratedLetter(rendered, protectedTokens, false);
+  const gateCheck = runCentralVerificationGate({
+    source: 'dynamic_template',
+    intent: 'write',
+    text: verifiedOutput.text,
+    userRequest: template.name,
+    rawNames,
+    expectedFacts: detectedLetterNumber
+      ? { bookNumbers: [detectedLetterNumber] }
+      : undefined,
+    protectedTokens,
+  });
+
   const allWarnings = Array.from(
-    new Set([...warnings, ...verifiedOutput.warnings]),
+    new Set([...warnings, ...verifiedOutput.warnings, ...gateCheck.warnings]),
   );
+
+  if (!gateCheck.passed) {
+    return {
+      valid: false,
+      errors: gateCheck.issues.map((msg, idx) => ({
+        key: `_gate_${idx}`,
+        label: 'بوابة التحقق المركزي',
+        message: msg,
+      })),
+      warnings: allWarnings,
+      renderedText: '',
+      staffNames: Array.from(new Set(collectedStaffNames)),
+      letterNumber: detectedLetterNumber,
+    };
+  }
 
   return {
     valid: true,
     errors: [],
     warnings: allWarnings,
-    renderedText: verifiedOutput.text,
+    renderedText: gateCheck.finalText,
     staffNames: Array.from(new Set(collectedStaffNames)),
     letterNumber: detectedLetterNumber,
   };

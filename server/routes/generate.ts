@@ -3,10 +3,9 @@ import { Router } from 'express';
 import { EXAMPLES, PATTERNS } from '../../src/data/knowledgeBase.ts';
 import { resolveBaghdadDates } from '../../src/lib/baghdadTime.ts';
 import {
-  analyzeConversationThread,
+  analyzeUserRequest,
   buildConciseSummary,
   buildPositionReportText,
-  classifyInternalTask,
   detectPositionReportScope,
   hasPositionDetailMentions,
   resolvePositionReportDate,
@@ -19,6 +18,7 @@ import {
   proofreadArabicOutput,
   proofreadGeneratedLetter,
 } from '../../src/lib/arabicProofreader.ts';
+import { runCentralVerificationGate } from '../../src/lib/verificationGate.ts';
 import { getAuthUser, requireAuth, requirePermission } from '../auth.ts';
 import { REQUEST_TIMEOUTS, type ThinkingLevelOption } from '../config.ts';
 import { generateRateLimiter } from '../middleware.ts';
@@ -30,6 +30,7 @@ import {
   buildProtectedTokensForGenerate,
   buildRepairPrompt,
   buildVehiclePromptBlock,
+  shouldInjectVehiclesForTask,
   type HistoryMessage,
 } from '../prompts/index.ts';
 import {
@@ -40,7 +41,6 @@ import {
 import {
   getActiveUserMemoryForGeneration,
   resolveAuthoritativeStaffForUser,
-  sanitizeMemoryForPrompt,
 } from '../userDataStore.ts';
 import { loadVehicles } from '../vehiclesStore.ts';
 import { rejectOwnerTampering } from './shared.ts';
@@ -131,9 +131,7 @@ export function createGenerateRouter(): Router {
         const userRequest = extractUserRequest(body.userRequest, contentFromClient);
         const history = sanitizeHistory(body.history);
         // Security invariant: NEVER trust client-supplied memory, rules, rawNames, or system instructions.
-        const memory = sanitizeMemoryForPrompt(
-          getActiveUserMemoryForGeneration(authUser.userId),
-        );
+        const memory = getActiveUserMemoryForGeneration(authUser.userId);
         const rawNames = resolveAuthoritativeStaffForUser(authUser.userId);
 
         if (!userRequest) {
@@ -148,17 +146,12 @@ export function createGenerateRouter(): Router {
 
         const requestTime = new Date();
         const previousLetter = getPreviousAssistantLetter(body.previousLetter, history);
-        const hasPreviousLetter = previousLetter.length > 20;
 
-        const threadAnalysis = analyzeConversationThread(userRequest, history, previousLetter);
-        const taskClassification = classifyInternalTask(
-          userRequest,
-          history,
-          hasPreviousLetter,
-          threadAnalysis,
-        );
-        const intent = taskClassification.mappedIntent;
-        const internalTask = taskClassification.internalTask;
+        const requestAnalysis = analyzeUserRequest(userRequest, history, previousLetter);
+        const threadAnalysis = requestAnalysis.thread;
+        const taskClassification = requestAnalysis.classification;
+        const intent = requestAnalysis.mappedIntent;
+        const internalTask = requestAnalysis.primaryIntent;
 
         const effectiveRequest =
           threadAnalysis.isContinuation && threadAnalysis.accumulatedRequest
@@ -183,6 +176,54 @@ export function createGenerateRouter(): Router {
             : effectiveRequest;
         const dateReport = resolveBaghdadDates(dateScanText, requestTime);
 
+        const requestAnalysisSummary = {
+          primaryIntent: requestAnalysis.primaryIntent,
+          operationType: requestAnalysis.operationType,
+          domain: requestAnalysis.domain,
+          detectedType: requestAnalysis.detectedType,
+          missingFields: requestAnalysis.missingFields,
+          needsClarification: requestAnalysis.needsClarification,
+          isFollowupOnPrevious: requestAnalysis.isFollowupOnPrevious,
+          multiGoal: requestAnalysis.multiGoal,
+        };
+
+        // Short-circuit deterministically before invoking Gemini when the request is ambiguous/underspecified
+        if (requestAnalysis.needsClarification && requestAnalysis.clarificationQuestion) {
+          console.log(
+            `[api/generate] clarification req=${requestId} task=${internalTask} domain=${requestAnalysis.domain} elapsedMs=${Date.now() - startedAt}`,
+          );
+          res.json({
+            reply: requestAnalysis.clarificationQuestion,
+            summary: '',
+            isGeneralQuestion: true,
+            intent: 'question',
+            modelUsed: 'request-analyzer',
+            detectedCategory: requestAnalysis.domain,
+            detectedType: requestAnalysis.detectedType,
+            usedIds: [],
+            usedExamples: [],
+            memoryUsed: false,
+            matchedStaff: [],
+            verification: {
+              passed: true,
+              retried: false,
+              issues: [],
+              warnings: [],
+            },
+            dateInfo: {
+              now: dateReport.now,
+              summaryLine: '',
+              hasAmbiguity: dateReport.hasAmbiguity,
+              hasConflict: dateReport.hasConflict,
+              hasInvalidDate: dateReport.hasInvalidDate,
+              expressions: dateReport.expressions,
+              dispatch: null,
+            },
+            requestAnalysis: requestAnalysisSummary,
+          });
+          return;
+        }
+
         const staffScanText =
           intent === 'followup' && previousLetter
             ? `${effectiveRequest}\n${previousLetter}`
@@ -192,6 +233,7 @@ export function createGenerateRouter(): Router {
           internalTask === 'general_chat' ||
           internalTask === 'administrative_qa' ||
           internalTask === 'cliche_search' ||
+          internalTask === 'clarification_needed' ||
           intent === 'question';
 
         const staffReport = isGeneral
@@ -203,14 +245,6 @@ export function createGenerateRouter(): Router {
               promptBlock: '',
             }
           : resolveStaffMentions(staffScanText, rawNames);
-
-        const accessibleVehicles = loadVehicles().filter((v) =>
-          canReadResource(authUser, v, 'vehicles'),
-        );
-        const vehiclePromptBlock = buildVehiclePromptBlock(
-          accessibleVehicles,
-          `${effectiveRequest}\n${previousLetter}`,
-        );
 
         const retrievalQuery =
           intent === 'followup' && previousLetter
@@ -224,6 +258,27 @@ export function createGenerateRouter(): Router {
           memory,
           6,
         );
+
+        const accessibleVehicles =
+          isGeneral || internalTask === 'fix'
+            ? []
+            : loadVehicles().filter((v) => canReadResource(authUser, v, 'vehicles'));
+        const vehicleScanText =
+          intent === 'followup' && previousLetter
+            ? `${effectiveRequest}\n${previousLetter}`
+            : effectiveRequest;
+        const vehicleCtx = {
+          intent,
+          internalTask,
+          qcat: retrieval.effCat ?? retrieval.qcat,
+          qtype: retrieval.qtype,
+          userRequest: effectiveRequest,
+          previousLetter,
+          vehicles: accessibleVehicles,
+        };
+        const vehiclePromptBlock = shouldInjectVehiclesForTask(vehicleCtx)
+          ? buildVehiclePromptBlock(accessibleVehicles, vehicleScanText, vehicleCtx)
+          : '';
 
         const positionScope =
           intent === 'write' || internalTask === 'context_continuation'
@@ -246,21 +301,23 @@ export function createGenerateRouter(): Router {
             positionDate?.weekdayName ?? '',
           ].filter(Boolean);
           const rawDeterministicBody = buildPositionReportText(positionScope, positionDate);
-          const deterministicBody = proofreadGeneratedLetter(
-            rawDeterministicBody,
-            posProtected,
-            true,
-          ).text;
-          const deterministicCheck = verifyAssistantOutput({
+          const gateCheck = runCentralVerificationGate({
+            source: 'deterministic_position',
             intent,
             userRequest: effectiveRequest,
-            body: deterministicBody,
+            text: rawDeterministicBody,
             staffReport,
             dispatch: null,
             qtype: 'موقف يومي',
             positionScope,
             positionDate,
+            protectedTokens: posProtected,
           });
+          const deterministicBody = gateCheck.finalText || proofreadGeneratedLetter(
+            rawDeterministicBody,
+            posProtected,
+            true,
+          ).text;
           const rawDeterministicSummary = buildConciseSummary(
             intent,
             '',
@@ -302,10 +359,14 @@ export function createGenerateRouter(): Router {
             memoryUsed: Boolean(retrieval.memoryPromptBlock),
             matchedStaff: [],
             verification: {
-              passed: deterministicCheck.passed,
+              status: gateCheck.status,
+              passed: gateCheck.passed,
               retried: false,
-              issues: deterministicCheck.issues,
-              warnings: deterministicCheck.warnings,
+              repaired: gateCheck.repaired,
+              reverified: gateCheck.reverified,
+              autoRepairs: gateCheck.autoRepairs,
+              issues: gateCheck.issues,
+              warnings: gateCheck.warnings,
             },
             dateInfo: {
               now: dateReport.now,
@@ -316,6 +377,7 @@ export function createGenerateRouter(): Router {
               expressions: dateReport.expressions,
               dispatch: null,
             },
+            requestAnalysis: requestAnalysisSummary,
           });
           return;
         }
@@ -326,6 +388,7 @@ export function createGenerateRouter(): Router {
           previousLetter,
           threadAnalysis,
           positionScope,
+          requestAnalysis,
         });
 
         const positionPromptBlock = positionScope
@@ -481,27 +544,12 @@ export function createGenerateRouter(): Router {
                 );
 
         let proofreadWarnings: string[] = [];
+        const protectedTokens = buildProtectedTokensForGenerate(
+          `${userRequest}\n${effectiveRequest}`,
+          staffReport,
+          dateReport,
+        );
         try {
-          const protectedTokens = buildProtectedTokensForGenerate(
-            `${userRequest}\n${effectiveRequest}`,
-            staffReport,
-            dateReport,
-          );
-          const proofreadBody = proofreadArabicOutput(parsed.body, {
-            mode: isGeneral ? 'general' : intent === 'fix' ? 'auto' : 'letter',
-            protectedValues: protectedTokens,
-            preserveTemplateStructure:
-              intent === 'write' || intent === 'followup' || intent === 'refine',
-            addTerminalPunctuation:
-              !isGeneral && (intent !== 'fix' || userRequest.length >= 25),
-          });
-          if (proofreadBody.changed && proofreadBody.text.trim()) {
-            parsed = { ...parsed, body: proofreadBody.text };
-          }
-          if (proofreadBody.warnings.length > 0) {
-            proofreadWarnings = proofreadBody.warnings;
-          }
-
           if (finalSummary.trim()) {
             finalSummary = proofreadArabicOutput(finalSummary, {
               mode: 'general',
@@ -511,13 +559,52 @@ export function createGenerateRouter(): Router {
           }
         } catch (proofErr) {
           console.warn(
-            `[api/generate] proofread fallback req=${requestId}:`,
+            `[api/generate] summary proofread fallback req=${requestId}:`,
             proofErr instanceof Error ? proofErr.message : String(proofErr),
           );
         }
 
+        // Mandatory Central Verification Gate (safe auto-repair + re-verification on exact final output)
+        const finalGate = runCentralVerificationGate({
+          source: 'gemini',
+          intent,
+          userRequest: effectiveRequest,
+          text: parsed.body,
+          previousLetter: intent === 'followup' ? previousLetter : undefined,
+          qtype: retrieval.qtype,
+          staffReport,
+          rawNames,
+          dispatch: internalTask === 'fix' || isGeneral ? null : dateReport.dispatch,
+          expectedFacts: {
+            dates: dateReport.dispatch?.departure
+              ? [
+                  dateReport.dispatch.departure.dateFormatted,
+                  ...(dateReport.dispatch.returnDate
+                    ? [dateReport.dispatch.returnDate.dateFormatted]
+                    : []),
+                ]
+              : undefined,
+            weekdays: dateReport.dispatch?.departure
+              ? [dateReport.dispatch.departure.weekdayName]
+              : undefined,
+            bookNumbers: requestAnalysis.extractedFacts.bookRefHints,
+            governorates: requestAnalysis.extractedFacts.destination
+              ? [requestAnalysis.extractedFacts.destination]
+              : undefined,
+            removedTarget: requestAnalysis.extractedFacts.removedTarget,
+          },
+          positionScope,
+          positionDate,
+          protectedTokens,
+        });
+
+        parsed = { ...parsed, body: finalGate.finalText };
+        proofreadWarnings = Array.from(
+          new Set([...proofreadWarnings, ...finalGate.warnings]),
+        );
+
         console.log(
-          `[api/generate] done req=${requestId} model=${modelUsed} intent=${intent} elapsedMs=${Date.now() - startedAt} retried=${retried}`,
+          `[api/generate] done req=${requestId} model=${modelUsed} intent=${intent} gate=${finalGate.status} repaired=${finalGate.repaired} reverified=${finalGate.reverified} elapsedMs=${Date.now() - startedAt} retried=${retried}`,
         );
 
         if (res.headersSent || clientClosed) {
@@ -551,10 +638,17 @@ export function createGenerateRouter(): Router {
             formattedInline: m.formattedInline ?? null,
           })),
           verification: {
-            passed: verification.passed,
+            status: finalGate.status,
+            passed: finalGate.passed,
             retried,
-            issues: verification.issues,
-            warnings: Array.from(new Set([...verification.warnings, ...proofreadWarnings])),
+            repaired: finalGate.repaired,
+            reverified: finalGate.reverified,
+            autoRepairs: finalGate.autoRepairs,
+            issues: finalGate.issues,
+            warnings: proofreadWarnings,
+            ...(finalGate.clarificationQuestion
+              ? { clarificationQuestion: finalGate.clarificationQuestion }
+              : {}),
           },
           dateInfo: {
             now: dateReport.now,
@@ -565,6 +659,7 @@ export function createGenerateRouter(): Router {
             expressions: dateReport.expressions,
             dispatch: dateReport.dispatch,
           },
+          requestAnalysis: requestAnalysisSummary,
         });
       } catch (err: unknown) {
         const message = err instanceof Error ? err.message : String(err);

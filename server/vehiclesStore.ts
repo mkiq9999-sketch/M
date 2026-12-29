@@ -84,14 +84,24 @@ export function loadVehicles(): VehicleRecord[] {
 export function saveVehicles(records: VehicleRecord[]): void {
   const normalized = records.slice(0, 1000).map(withPrivateVehicleDefaults);
   withTransaction((db) => {
-    db.exec('DELETE FROM vehicles;');
-    const insert = db.prepare(
-      `INSERT INTO vehicles
+    const incomingIds = new Set(normalized.map((v) => v.id));
+    const existingRows = db
+      .prepare(`SELECT id FROM vehicles`)
+      .all() as unknown as Array<{ id: string }>;
+    const deleteStmt = db.prepare(`DELETE FROM vehicles WHERE id = ?`);
+    for (const row of existingRows) {
+      if (!incomingIds.has(row.id)) {
+        deleteStmt.run(row.id);
+      }
+    }
+
+    const upsert = db.prepare(
+      `INSERT OR REPLACE INTO vehicles
          (id, sort_order, data_json, owner_id, plate_norm, created_at, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, ?)`,
     );
     normalized.forEach((v, idx) => {
-      insert.run(
+      upsert.run(
         v.id,
         idx,
         JSON.stringify(v),

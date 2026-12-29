@@ -4,6 +4,7 @@ import {
   proofreadFreeTextField,
   proofreadGeneratedLetter,
 } from './arabicProofreader';
+import { runCentralVerificationGate } from './verificationGate';
 
 export type EndorsementModelType = 'service_continuity' | 'no_family_allowance';
 
@@ -104,13 +105,42 @@ export function buildServiceContinuityEndorsement(
     [...protectedIdentity, cleanDestination],
     true,
   );
+  const gateCheck = runCentralVerificationGate({
+    source: 'admin_endorsement',
+    intent: 'write',
+    text: proofreadFinal.text,
+    selectedStaff: input.selectedStaff
+      ? [
+          {
+            name: staffCheck.name,
+            employeeId: staffCheck.employeeId,
+            needsReview: input.selectedStaff.needsReview,
+          },
+        ]
+      : undefined,
+    protectedTokens: [...protectedIdentity, cleanDestination],
+  });
+
+  const combinedWarnings = Array.from(
+    new Set([...proofreadFinal.warnings, ...gateCheck.warnings]),
+  );
+
+  if (!gateCheck.passed) {
+    return {
+      valid: false,
+      text: '',
+      missingFields: [],
+      errorMessage: gateCheck.issues[0] || 'تعذّر التحقق من صحة كتاب التأييد.',
+      warnings: combinedWarnings,
+    };
+  }
 
   return {
     valid: true,
-    text: proofreadFinal.text,
+    text: gateCheck.finalText,
     missingFields: [],
     errorMessage: '',
-    warnings: proofreadFinal.warnings,
+    warnings: combinedWarnings,
   };
 }
 
@@ -159,13 +189,42 @@ export function buildNoFamilyAllowanceEndorsement(
     [...protectedIdentity, cleanDestination],
     true,
   );
+  const gateCheck = runCentralVerificationGate({
+    source: 'admin_endorsement',
+    intent: 'write',
+    text: proofreadFinal.text,
+    selectedStaff: input.selectedStaff
+      ? [
+          {
+            name: staffCheck.name,
+            employeeId: staffCheck.employeeId,
+            needsReview: input.selectedStaff.needsReview,
+          },
+        ]
+      : undefined,
+    protectedTokens: [...protectedIdentity, cleanDestination],
+  });
+
+  const combinedWarnings = Array.from(
+    new Set([...proofreadFinal.warnings, ...gateCheck.warnings]),
+  );
+
+  if (!gateCheck.passed) {
+    return {
+      valid: false,
+      text: '',
+      missingFields: [],
+      errorMessage: gateCheck.issues[0] || 'تعذّر التحقق من صحة كتاب التأييد.',
+      warnings: combinedWarnings,
+    };
+  }
 
   return {
     valid: true,
-    text: proofreadFinal.text,
+    text: gateCheck.finalText,
     missingFields: [],
     errorMessage: '',
-    warnings: proofreadFinal.warnings,
+    warnings: combinedWarnings,
   };
 }
 

@@ -189,6 +189,7 @@ export function parseModelResponse(
     internalTask === 'general_chat' ||
     internalTask === 'administrative_qa' ||
     internalTask === 'cliche_search' ||
+    internalTask === 'clarification_needed' ||
     /^\[إجابة عامة\]\s*:/i.test(trimmed);
 
   if (isQuestionLike) {

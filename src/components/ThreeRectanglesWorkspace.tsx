@@ -73,6 +73,7 @@ import { OutgoingActionView } from './OutgoingActionView';
 import { EndorsementsView } from './EndorsementsView';
 import { ElectronicBookButton } from './ElectronicBookButton';
 import { proofreadGeneratedLetter } from '../lib/arabicProofreader';
+import { runCentralVerificationGate } from '../lib/verificationGate';
 
 interface ThreeRectanglesWorkspaceProps {
   originalText: string;
@@ -441,21 +442,40 @@ export function ThreeRectanglesWorkspace({
     const { weekdayName } = getCalendarWeekday(parsed.year, parsed.month, parsed.day);
     const dateFormatted = formatCalendarDate(parsed.year, parsed.month, parsed.day);
     const protectedTokens = [weekdayName, dateFormatted];
+    const posDate = { weekdayName, dateFormatted };
 
-    setManagersPositionText(
-      proofreadGeneratedLetter(
-        `نرفق لكم الموقف اليومي الخاص بالسادة المسؤولين ليوم (${weekdayName}) الموافق (${dateFormatted})، للتفضل بالعلم مع التقدير.`,
-        protectedTokens,
-        true,
-      ).text,
-    );
-    setStaffPositionText(
-      proofreadGeneratedLetter(
-        `نرفق لكم الموقف اليومي الخاص بالمنتسبين ليوم (${weekdayName}) الموافق (${dateFormatted})، للتفضل بالعلم مع التقدير.`,
-        protectedTokens,
-        true,
-      ).text,
-    );
+    const managersDraft = proofreadGeneratedLetter(
+      `نرفق لكم الموقف اليومي الخاص بالسادة المسؤولين ليوم (${weekdayName}) الموافق (${dateFormatted})، للتفضل بالعلم مع التقدير.`,
+      protectedTokens,
+      true,
+    ).text;
+    const managersGate = runCentralVerificationGate({
+      source: 'admin_position',
+      intent: 'write',
+      text: managersDraft,
+      qtype: 'موقف يومي',
+      positionScope: 'managers',
+      positionDate: posDate,
+      protectedTokens,
+    });
+
+    const staffDraft = proofreadGeneratedLetter(
+      `نرفق لكم الموقف اليومي الخاص بالمنتسبين ليوم (${weekdayName}) الموافق (${dateFormatted})، للتفضل بالعلم مع التقدير.`,
+      protectedTokens,
+      true,
+    ).text;
+    const staffGate = runCentralVerificationGate({
+      source: 'admin_position',
+      intent: 'write',
+      text: staffDraft,
+      qtype: 'موقف يومي',
+      positionScope: 'staff',
+      positionDate: posDate,
+      protectedTokens,
+    });
+
+    setManagersPositionText(managersGate.finalText);
+    setStaffPositionText(staffGate.finalText);
   }
 
   function handleGenerateMobashara() {
@@ -506,29 +526,56 @@ export function ThreeRectanglesWorkspace({
         ? `تنبيه: الرقم الوظيفي للمنتسب «${matchedStaff.name}» موسوم للمراجعة (تحقق من عدم التكرار).`
         : '',
     );
+    const mobProtectedTokens = [
+      cleanNum,
+      letterDateFmt,
+      matchedStaff.name,
+      matchedStaff.employeeId,
+      resumptionDateFmt,
+      mobResumptionTime,
+      'ق.ظ',
+      'ب.ظ',
+    ].filter(Boolean);
     const rawMobasharaText = `إشارة إلى كتابكم ذي العدد (${cleanNum}) في (${letterDateFmt})، باشر السيد (${staffInline}) في مقر عمله بتاريخ (${resumptionDateFmt}) (${mobResumptionTime})، للتفضل بالعلم والاطلاع.`;
     const proofreadMobasharaReport = proofreadGeneratedLetter(
       rawMobasharaText,
-      [
-        cleanNum,
-        letterDateFmt,
-        matchedStaff.name,
-        matchedStaff.employeeId,
-        resumptionDateFmt,
-        mobResumptionTime,
-        'ق.ظ',
-        'ب.ظ',
-      ],
+      mobProtectedTokens,
       true,
     );
+    const mobGate = runCentralVerificationGate({
+      source: 'admin_mobashara',
+      intent: 'write',
+      text: proofreadMobasharaReport.text,
+      qtype: 'مباشرة',
+      selectedStaff: [
+        {
+          name: matchedStaff.name,
+          employeeId: matchedStaff.employeeId,
+          needsReview: matchedStaff.needsReview,
+        },
+      ],
+      expectedFacts: {
+        bookNumbers: [cleanNum],
+        dates: [letterDateFmt, resumptionDateFmt],
+      },
+      protectedTokens: mobProtectedTokens,
+    });
 
-    if (proofreadMobasharaReport.warnings.length > 0) {
+    if (!mobGate.passed) {
+      setMobError(mobGate.issues[0] || 'تعذّر اعتماد نص المباشرة لوجود خطأ في البيانات.');
+      return;
+    }
+
+    const combinedMobWarnings = Array.from(
+      new Set([...proofreadMobasharaReport.warnings, ...mobGate.warnings]),
+    );
+    if (combinedMobWarnings.length > 0) {
       setMobWarning((prev) =>
-        [prev, ...proofreadMobasharaReport.warnings].filter(Boolean).join(' • '),
+        [prev, ...combinedMobWarnings].filter(Boolean).join(' • '),
       );
     }
 
-    setMobOutputText(proofreadMobasharaReport.text);
+    setMobOutputText(mobGate.finalText);
   }
 
   function handleClearMobashara() {
@@ -591,29 +638,56 @@ export function ThreeRectanglesWorkspace({
         : '',
     );
 
+    const infProtectedTokens = [
+      cleanNum,
+      letterDateFmt,
+      matchedStaff.name,
+      matchedStaff.employeeId,
+      infDateFmt,
+      infTime,
+      'ق.ظ',
+      'ب.ظ',
+    ].filter(Boolean);
     const rawInfikakText = `إشارة إلى كتابكم ذي العدد (${cleanNum}) في (${letterDateFmt})، انفك السيد (${staffInline}) من قسمنا بتاريخ (${infDateFmt}) (${infTime})، للتفضل بالعلم مع التقدير.`;
     const proofreadInfikakReport = proofreadGeneratedLetter(
       rawInfikakText,
-      [
-        cleanNum,
-        letterDateFmt,
-        matchedStaff.name,
-        matchedStaff.employeeId,
-        infDateFmt,
-        infTime,
-        'ق.ظ',
-        'ب.ظ',
-      ],
+      infProtectedTokens,
       true,
     );
+    const infGate = runCentralVerificationGate({
+      source: 'admin_infikak',
+      intent: 'write',
+      text: proofreadInfikakReport.text,
+      qtype: 'انفكاك',
+      selectedStaff: [
+        {
+          name: matchedStaff.name,
+          employeeId: matchedStaff.employeeId,
+          needsReview: matchedStaff.needsReview,
+        },
+      ],
+      expectedFacts: {
+        bookNumbers: [cleanNum],
+        dates: [letterDateFmt, infDateFmt],
+      },
+      protectedTokens: infProtectedTokens,
+    });
 
-    if (proofreadInfikakReport.warnings.length > 0) {
+    if (!infGate.passed) {
+      setInfError(infGate.issues[0] || 'تعذّر اعتماد نص الانفكاك لوجود خطأ في البيانات.');
+      return;
+    }
+
+    const combinedInfWarnings = Array.from(
+      new Set([...proofreadInfikakReport.warnings, ...infGate.warnings]),
+    );
+    if (combinedInfWarnings.length > 0) {
       setInfWarning((prev) =>
-        [prev, ...proofreadInfikakReport.warnings].filter(Boolean).join(' • '),
+        [prev, ...combinedInfWarnings].filter(Boolean).join(' • '),
       );
     }
 
-    setInfOutputText(proofreadInfikakReport.text);
+    setInfOutputText(infGate.finalText);
   }
 
   function handleClearInfikak() {

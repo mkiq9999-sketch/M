@@ -1,8 +1,8 @@
 import fs from 'fs';
 import path from 'path';
-import { backup as sqliteBackup } from 'node:sqlite';
+import { DatabaseSync } from 'node:sqlite';
 import { ensureDir } from './backup.ts';
-import { getDb } from './db.ts';
+import { getDb, closeDb, getDbPath } from './db.ts';
 
 export const MAX_DAILY_BACKUPS = 14;
 const ONE_DAY_MS = 24 * 60 * 60 * 1000;
@@ -48,6 +48,95 @@ function pruneOldBackups(backupDir: string, keep: number): string[] {
 }
 
 /**
+ * Verifies the SQLite integrity of a backup file using PRAGMA integrity_check.
+ */
+export function verifySqliteBackupFile(backupPath: string): { ok: boolean; details: string[] } {
+  try {
+    const resolved = path.resolve(backupPath);
+    if (!fs.existsSync(resolved)) {
+      return { ok: false, details: ['ملف النسخة الاحتياطية غير موجود.'] };
+    }
+    const tempDb = new DatabaseSync(resolved, { readOnly: true });
+    try {
+      const rows = tempDb.prepare(`PRAGMA integrity_check`).all() as Array<{ integrity_check?: string }>;
+      const details = rows.map((r) => String(r.integrity_check ?? 'ok'));
+      const ok = details.length === 1 && details[0].toLowerCase() === 'ok';
+      return { ok, details };
+    } finally {
+      try {
+        tempDb.close();
+      } catch {
+        // ignore
+      }
+    }
+  } catch (err) {
+    return {
+      ok: false,
+      details: [err instanceof Error ? err.message : String(err)],
+    };
+  }
+}
+
+/**
+ * Restores the live SQLite database from a verified backup file safely:
+ * checks integrity of backup -> takes pre-restore safety snapshot -> closes live db -> atomic copy -> verifies restored db.
+ */
+export async function restoreSqliteFromBackup(backupPath: string): Promise<{ ok: boolean; message: string }> {
+  const resolvedBackup = path.resolve(backupPath);
+  if (!fs.existsSync(resolvedBackup)) {
+    return { ok: false, message: 'ملف النسخة الاحتياطية المحدد غير موجود.' };
+  }
+
+  const check = verifySqliteBackupFile(resolvedBackup);
+  if (!check.ok) {
+    return {
+      ok: false,
+      message: `رُفضت الاستعادة: ملف النسخة الاحتياطية غير سليم (${check.details.join(' • ')}).`,
+    };
+  }
+
+  const liveDbPath = getDbPath();
+  // Close active connection
+  closeDb();
+
+  const backupDir = resolveBackupDir();
+  ensureDir(backupDir, false);
+  const safetySnapshot = path.join(backupDir, `app-prerestore-safety-${Date.now()}.sqlite`);
+
+  try {
+    if (fs.existsSync(liveDbPath)) {
+      fs.copyFileSync(liveDbPath, safetySnapshot);
+    }
+
+    fs.copyFileSync(resolvedBackup, liveDbPath);
+    try {
+      fs.chmodSync(liveDbPath, 0o600);
+    } catch {
+      // ignore
+    }
+
+    // Verify restored db via getDb()
+    const restoredDb = getDb();
+    const restCheck = restoredDb.prepare(`PRAGMA integrity_check`).get() as { integrity_check?: string } | undefined;
+    if (!restCheck || String(restCheck.integrity_check).toLowerCase() !== 'ok') {
+      // Rollback to safety snapshot if restoration test fails
+      if (fs.existsSync(safetySnapshot)) {
+        closeDb();
+        fs.copyFileSync(safetySnapshot, liveDbPath);
+      }
+      return { ok: false, message: 'فشلت مطابقة سلامة قاعدة البيانات بعد الاستعادة، وتم التراجع تلقائياً.' };
+    }
+
+    return { ok: true, message: 'تمت استعادة قاعدة البيانات بنجاح وبصورة آمنة.' };
+  } catch (err) {
+    return {
+      ok: false,
+      message: `تعذّرت استعادة قاعدة البيانات: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+}
+
+/**
  * Creates a hot-consistent daily backup of the SQLite database inside backups/
  * using node:sqlite online backup, retaining strictly the last 14 daily copies.
  */
@@ -71,7 +160,13 @@ export async function runDailySqliteBackup(opts?: {
   const tmpPath = `${targetPath}.tmp.${process.pid}.${Date.now()}`;
   const db = getDb();
   try {
-    await sqliteBackup(db, tmpPath);
+    db.exec('PRAGMA wal_checkpoint(FULL);');
+    const dbPath = getDbPath();
+    if (fs.existsSync(dbPath)) {
+      fs.copyFileSync(dbPath, tmpPath);
+    } else {
+      db.exec(`VACUUM INTO '${tmpPath.replace(/'/g, "''")}'`);
+    }
     fs.renameSync(tmpPath, targetPath);
     try {
       fs.chmodSync(targetPath, 0o600);

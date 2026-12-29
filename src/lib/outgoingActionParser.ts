@@ -9,6 +9,7 @@ import {
   proofreadFreeTextField,
   proofreadGeneratedLetter,
 } from './arabicProofreader';
+import { runCentralVerificationGate } from './verificationGate';
 
 export {
   APPROVED_DEPUTY_LABEL,
@@ -1614,11 +1615,46 @@ export function buildOutgoingActionLetter(
     protectedTokens,
     true,
   );
+  const gateCheck = runCentralVerificationGate({
+    source: 'outgoing_letter',
+    intent: 'write',
+    text: proofreadFinal.text,
+    expectedFacts: {
+      bookNumbers: [cleanNum],
+      dates: [cleanDate],
+    },
+    protectedTokens,
+  });
+
+  const combinedWarnings = Array.from(
+    new Set([...proofreadFinal.warnings, ...gateCheck.warnings]),
+  );
+
+  if (!gateCheck.passed) {
+    return {
+      valid: false,
+      missingFields: gateCheck.issues,
+      letterText: '',
+      warnings: combinedWarnings,
+    };
+  }
 
   return {
     valid: true,
     missingFields: [],
-    letterText: proofreadFinal.text,
-    warnings: proofreadFinal.warnings,
+    letterText: gateCheck.finalText,
+    warnings: combinedWarnings,
   };
+}
+
+export function extractOutgoingAnalysisFromRawText(
+  rawText: string,
+  pageIdentifiers: string[] = ['page-1'],
+): OutgoingAnalysisResult {
+  const pages: ExtractedPageText[] = pageIdentifiers.map((id, idx) => ({
+    pageNumber: idx + 1,
+    text: String(rawText || ''),
+    method: 'text',
+  }));
+  return analyzeOfficialLetterText(pages, 'document.pdf', 'pdf_text', 12);
 }

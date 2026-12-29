@@ -10,7 +10,13 @@ import type {
   RuleRecord,
 } from '../src/types.ts';
 import { DEFAULT_DATA_DIR, resolveSafeDataPath } from './backup.ts';
-import { getDb } from './db.ts';
+import { getDb, withTransaction } from './db.ts';
+import {
+  mergeHistoryRecordsSafe,
+  mergeMemoryStoresSafe,
+  mergeStaffWithPrecedence,
+  type StaffMergeConflict,
+} from '../src/lib/userSync.ts';
 
 const USER_SPACES_DIR = resolveSafeDataPath(
   process.env.USER_SPACES_DIR,
@@ -98,13 +104,13 @@ export function loadReferenceStaff(): StoredReferenceStaff {
 
 export function saveReferenceStaff(
   rawNames: string,
-  updatedByUserId: string,
+  updatedByUserId = 'system',
 ): StoredReferenceStaff {
   const db = getDb();
   const record: StoredReferenceStaff = {
     rawNames: rawNames.slice(0, MAX_STAFF_CHARS),
     updatedAt: new Date().toISOString(),
-    updatedBy: updatedByUserId,
+    updatedBy: updatedByUserId || 'system',
   };
   db.prepare(
     `INSERT OR REPLACE INTO reference_staff (id, raw_names, updated_at, updated_by)
@@ -174,16 +180,53 @@ export function loadStaffDirectoryFile(): { rawNames: string; updatedAt: string 
   };
 }
 
+export interface AuthoritativeStaffResolution {
+  referenceRawNames: string;
+  referenceUpdatedAt: string;
+  privateNames: string;
+  acceptedPrivateNames: string;
+  mergedRawNames: string;
+  conflicts: StaffMergeConflict[];
+  source: 'sqlite-reference' | 'server-file' | 'empty';
+}
+
+/**
+ * Authoritative staff directory details for generation & UI:
+ * reads the SQLite reference_staff (falling back to server/data/staff-directory.txt if empty)
+ * and merges the user's SQLite private staff with Reference Precedence on conflicts.
+ */
+export function resolveAuthoritativeStaffDetailsForUser(
+  userId: string,
+): AuthoritativeStaffResolution {
+  const ref = loadReferenceStaff();
+  const referenceRawNames = ref.rawNames.trim();
+  const privateNames = loadUserPrivateStaff(userId).trim();
+  const merged = mergeStaffWithPrecedence(referenceRawNames, privateNames);
+  const source: AuthoritativeStaffResolution['source'] = referenceRawNames
+    ? ref.updatedBy === 'system' && fs.existsSync(STAFF_DIRECTORY_FILE)
+      ? 'server-file'
+      : 'sqlite-reference'
+    : 'empty';
+
+  return {
+    referenceRawNames,
+    referenceUpdatedAt: ref.updatedAt,
+    privateNames,
+    acceptedPrivateNames: merged.acceptedPrivateRaw,
+    mergedRawNames: merged.mergedRaw,
+    conflicts: merged.conflicts,
+    source,
+  };
+}
+
 /**
  * Authoritative staff directory for generation:
- * combines server/data/staff-directory.txt with the authenticated user's SQLite-stored
- * private staff entries — NEVER client req.body.rawNames.
+ * combines SQLite reference_staff (or server file fallback) with the authenticated user's
+ * SQLite-stored private staff supplement under Reference-Wins conflict precedence —
+ * NEVER trusts client req.body.rawNames.
  */
 export function resolveAuthoritativeStaffForUser(userId: string): string {
-  const reference = loadStaffDirectoryFile().rawNames.trim();
-  const privateEntries = loadUserPrivateStaff(userId).trim();
-  if (!privateEntries) return reference;
-  return `${reference}\n${privateEntries}`;
+  return resolveAuthoritativeStaffDetailsForUser(userId).mergedRawNames;
 }
 
 // ─────────────────────────────────────────────────────────────────
@@ -285,12 +328,63 @@ export function saveUserMemory(userId: string, input: Partial<MemoryStore>): Mem
     : [];
 
   const payload: MemoryStore = { corrections, rules, pendingSuggestions, conflicts };
-  const db = getDb();
-  db.prepare(
-    `INSERT OR REPLACE INTO user_memory (owner_id, data_json, updated_at)
-     VALUES (?, ?, ?)`,
-  ).run(userId, JSON.stringify(payload), new Date().toISOString());
+  withTransaction((db) => {
+    db.prepare(
+      `INSERT OR REPLACE INTO user_memory (owner_id, data_json, updated_at)
+       VALUES (?, ?, ?)`,
+    ).run(userId, JSON.stringify(payload), new Date().toISOString());
+  });
   return payload;
+}
+
+export function mergeUserMemory(
+  userId: string,
+  incoming: Partial<MemoryStore>,
+): {
+  memory: MemoryStore;
+  changed: boolean;
+  addedRules: number;
+  addedCorrections: number;
+  updatedItems: number;
+} {
+  return withTransaction((db) => {
+    const current = loadUserMemory(userId);
+    const sanitizedIncoming: MemoryStore = {
+      rules: Array.isArray(incoming.rules)
+        ? incoming.rules
+            .map(sanitizeRuleRecord)
+            .filter((x): x is RuleRecord => x !== null)
+        : [],
+      corrections: Array.isArray(incoming.corrections)
+        ? incoming.corrections
+            .map(sanitizeCorrectionRecord)
+            .filter((x): x is CorrectionRecord => x !== null)
+        : [],
+      pendingSuggestions: Array.isArray(incoming.pendingSuggestions)
+        ? (incoming.pendingSuggestions.slice(-40) as PendingRuleSuggestion[])
+        : [],
+      conflicts: Array.isArray(incoming.conflicts)
+        ? (incoming.conflicts.slice(-40) as RuleConflict[])
+        : [],
+    };
+    const res = mergeMemoryStoresSafe(current, sanitizedIncoming, {
+      maxRules: MAX_RULES,
+      maxCorrections: MAX_CORRECTIONS,
+    });
+    if (res.changedFromServer) {
+      db.prepare(
+        `INSERT OR REPLACE INTO user_memory (owner_id, data_json, updated_at)
+         VALUES (?, ?, ?)`,
+      ).run(userId, JSON.stringify(res.merged), new Date().toISOString());
+    }
+    return {
+      memory: res.merged,
+      changed: res.changedFromServer,
+      addedRules: res.addedRules,
+      addedCorrections: res.addedCorrections,
+      updatedItems: res.updatedItems,
+    };
+  });
 }
 
 /**
@@ -372,27 +466,42 @@ export function addUserRule(
 ): RuleRecord | null {
   const text = typeof payload.text === 'string' ? payload.text.trim().slice(0, 1500) : '';
   if (!text) return null;
-  const current = loadUserMemory(userId);
-  const created: RuleRecord = {
-    id: 'R_' + Date.now().toString(36) + '_' + crypto.randomBytes(3).toString('hex'),
-    time: new Date().toISOString(),
-    cat:
-      typeof payload.cat === 'string' && payload.cat.trim()
-        ? payload.cat.trim().slice(0, 80)
-        : '*',
-    text,
-    status: payload.status === 'disabled' ? 'disabled' : 'active',
-  };
-  saveUserMemory(userId, { ...current, rules: [...current.rules, created] });
-  return created;
+  return withTransaction((db) => {
+    const current = loadUserMemory(userId);
+    const created: RuleRecord = {
+      id: 'R_' + Date.now().toString(36) + '_' + crypto.randomBytes(3).toString('hex'),
+      time: new Date().toISOString(),
+      cat:
+        typeof payload.cat === 'string' && payload.cat.trim()
+          ? payload.cat.trim().slice(0, 80)
+          : '*',
+      text,
+      status: payload.status === 'disabled' ? 'disabled' : 'active',
+    };
+    const nextPayload: MemoryStore = {
+      ...current,
+      rules: [...current.rules, created].slice(-MAX_RULES),
+    };
+    db.prepare(
+      `INSERT OR REPLACE INTO user_memory (owner_id, data_json, updated_at)
+       VALUES (?, ?, ?)`,
+    ).run(userId, JSON.stringify(nextPayload), new Date().toISOString());
+    return created;
+  });
 }
 
 export function deleteUserRule(userId: string, ruleId: string): boolean {
-  const current = loadUserMemory(userId);
-  const nextRules = current.rules.filter((r) => r.id !== ruleId);
-  if (nextRules.length === current.rules.length) return false;
-  saveUserMemory(userId, { ...current, rules: nextRules });
-  return true;
+  return withTransaction((db) => {
+    const current = loadUserMemory(userId);
+    const nextRules = current.rules.filter((r) => r.id !== ruleId);
+    if (nextRules.length === current.rules.length) return false;
+    const nextPayload: MemoryStore = { ...current, rules: nextRules };
+    db.prepare(
+      `INSERT OR REPLACE INTO user_memory (owner_id, data_json, updated_at)
+       VALUES (?, ?, ?)`,
+    ).run(userId, JSON.stringify(nextPayload), new Date().toISOString());
+    return true;
+  });
 }
 
 export function addUserCorrection(
@@ -408,36 +517,48 @@ export function addUserCorrection(
 ): CorrectionRecord | null {
   const right = typeof payload.right === 'string' ? payload.right.trim().slice(0, 6000) : '';
   if (!right) return null;
-  const current = loadUserMemory(userId);
-  const created: CorrectionRecord = {
-    id: 'C_' + Date.now().toString(36) + '_' + crypto.randomBytes(3).toString('hex'),
-    time: new Date().toISOString(),
-    cat:
-      typeof payload.cat === 'string' && payload.cat.trim()
-        ? payload.cat.trim().slice(0, 80)
-        : 'عام',
-    type:
-      typeof payload.type === 'string' && payload.type.trim()
-        ? payload.type.trim().slice(0, 80)
-        : 'عام',
-    request: typeof payload.request === 'string' ? payload.request.slice(0, 4000) : '',
-    wrong: typeof payload.wrong === 'string' ? payload.wrong.slice(0, 6000) : '',
-    right,
-    note: typeof payload.note === 'string' ? payload.note.slice(0, 1000) : '',
-  };
-  saveUserMemory(userId, {
-    ...current,
-    corrections: [...current.corrections, created],
+  return withTransaction((db) => {
+    const current = loadUserMemory(userId);
+    const created: CorrectionRecord = {
+      id: 'C_' + Date.now().toString(36) + '_' + crypto.randomBytes(3).toString('hex'),
+      time: new Date().toISOString(),
+      cat:
+        typeof payload.cat === 'string' && payload.cat.trim()
+          ? payload.cat.trim().slice(0, 80)
+          : 'عام',
+      type:
+        typeof payload.type === 'string' && payload.type.trim()
+          ? payload.type.trim().slice(0, 80)
+          : 'عام',
+      request: typeof payload.request === 'string' ? payload.request.slice(0, 4000) : '',
+      wrong: typeof payload.wrong === 'string' ? payload.wrong.slice(0, 6000) : '',
+      right,
+      note: typeof payload.note === 'string' ? payload.note.slice(0, 1000) : '',
+    };
+    const nextPayload: MemoryStore = {
+      ...current,
+      corrections: [...current.corrections, created].slice(-MAX_CORRECTIONS),
+    };
+    db.prepare(
+      `INSERT OR REPLACE INTO user_memory (owner_id, data_json, updated_at)
+       VALUES (?, ?, ?)`,
+    ).run(userId, JSON.stringify(nextPayload), new Date().toISOString());
+    return created;
   });
-  return created;
 }
 
 export function deleteUserCorrection(userId: string, correctionId: string): boolean {
-  const current = loadUserMemory(userId);
-  const next = current.corrections.filter((c) => c.id !== correctionId);
-  if (next.length === current.corrections.length) return false;
-  saveUserMemory(userId, { ...current, corrections: next });
-  return true;
+  return withTransaction((db) => {
+    const current = loadUserMemory(userId);
+    const next = current.corrections.filter((c) => c.id !== correctionId);
+    if (next.length === current.corrections.length) return false;
+    const nextPayload: MemoryStore = { ...current, corrections: next };
+    db.prepare(
+      `INSERT OR REPLACE INTO user_memory (owner_id, data_json, updated_at)
+       VALUES (?, ?, ?)`,
+    ).run(userId, JSON.stringify(nextPayload), new Date().toISOString());
+    return true;
+  });
 }
 
 // ─────────────────────────────────────────────────────────────────
@@ -498,37 +619,73 @@ export function appendUserHistory(
 ): HistoryRecord | null {
   const rec = sanitizeHistoryRecord(payload);
   if (!rec) return null;
-  const current = loadUserHistory(userId);
-  const next = [rec, ...current.filter((item) => item.id !== rec.id)].slice(
-    0,
-    MAX_HISTORY_ITEMS,
-  );
-  const db = getDb();
-  db.prepare(
-    `INSERT OR REPLACE INTO user_history (owner_id, records_json, updated_at)
-     VALUES (?, ?, ?)`,
-  ).run(userId, JSON.stringify(next), new Date().toISOString());
-  return rec;
+  return withTransaction((db) => {
+    const current = loadUserHistory(userId);
+    const next = [rec, ...current.filter((item) => item.id !== rec.id)].slice(
+      0,
+      MAX_HISTORY_ITEMS,
+    );
+    db.prepare(
+      `INSERT OR REPLACE INTO user_history (owner_id, records_json, updated_at)
+       VALUES (?, ?, ?)`,
+    ).run(userId, JSON.stringify(next), new Date().toISOString());
+    return rec;
+  });
+}
+
+export function mergeUserHistory(
+  userId: string,
+  incomingRaw: unknown,
+): { records: HistoryRecord[]; changed: boolean; addedCount: number } {
+  const incomingList = Array.isArray(incomingRaw)
+    ? incomingRaw
+        .map(sanitizeHistoryRecord)
+        .filter((x): x is HistoryRecord => x !== null)
+    : [];
+  return withTransaction((db) => {
+    const current = loadUserHistory(userId);
+    const res = mergeHistoryRecordsSafe(current, incomingList, MAX_HISTORY_ITEMS);
+    if (res.changedFromServer) {
+      db.prepare(
+        `INSERT OR REPLACE INTO user_history (owner_id, records_json, updated_at)
+         VALUES (?, ?, ?)`,
+      ).run(userId, JSON.stringify(res.merged), new Date().toISOString());
+    }
+    return {
+      records: res.merged,
+      changed: res.changedFromServer,
+      addedCount: res.addedCount,
+    };
+  });
 }
 
 export function deleteUserHistoryItem(userId: string, recordId: string): boolean {
-  const current = loadUserHistory(userId);
-  const next = current.filter((item) => item.id !== recordId);
-  if (next.length === current.length) return false;
-  const db = getDb();
-  db.prepare(
-    `INSERT OR REPLACE INTO user_history (owner_id, records_json, updated_at)
-     VALUES (?, ?, ?)`,
-  ).run(userId, JSON.stringify(next), new Date().toISOString());
-  return true;
+  return withTransaction((db) => {
+    const current = loadUserHistory(userId);
+    const next = current.filter((item) => item.id !== recordId);
+    if (next.length === current.length) return false;
+    db.prepare(
+      `INSERT OR REPLACE INTO user_history (owner_id, records_json, updated_at)
+       VALUES (?, ?, ?)`,
+    ).run(userId, JSON.stringify(next), new Date().toISOString());
+    return true;
+  });
 }
 
 export function clearUserHistory(userId: string): void {
-  const db = getDb();
-  db.prepare(
-    `INSERT OR REPLACE INTO user_history (owner_id, records_json, updated_at)
-     VALUES (?, ?, ?)`,
-  ).run(userId, JSON.stringify([]), new Date().toISOString());
+  withTransaction((db) => {
+    const current = loadUserHistory(userId);
+    if (current.length > 0) {
+      db.prepare(
+        `INSERT OR REPLACE INTO meta (key, value, updated_at)
+         VALUES (?, ?, ?)`,
+      ).run(`history_clear_backup:${userId}`, JSON.stringify(current), new Date().toISOString());
+    }
+    db.prepare(
+      `INSERT OR REPLACE INTO user_history (owner_id, records_json, updated_at)
+       VALUES (?, ?, ?)`,
+    ).run(userId, JSON.stringify([]), new Date().toISOString());
+  });
 }
 
 export function getUserSpacesBaseDir(): string {

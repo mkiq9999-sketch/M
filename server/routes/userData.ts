@@ -19,11 +19,11 @@ import {
   deleteUserHistoryItem,
   deleteUserRule,
   loadReferenceStaff,
-  loadStaffDirectoryFile,
   loadUserHistory,
   loadUserMemory,
-  loadUserPrivateStaff,
-  resolveAuthoritativeStaffForUser,
+  mergeUserHistory,
+  mergeUserMemory,
+  resolveAuthoritativeStaffDetailsForUser,
   saveReferenceStaff,
   saveUserMemory,
   saveUserPrivateStaff,
@@ -49,6 +49,14 @@ export function createUserDataRouter(): Router {
     const body = (req.body ?? {}) as Partial<MemoryStore>;
     const saved = saveUserMemory(authUser.userId, body);
     res.json({ memory: saved });
+  });
+
+  router.post('/memory/merge', requireAuth, requirePermission('memory:update'), (req, res) => {
+    const authUser = getAuthUser(req)!;
+    if (rejectOwnerTampering(req, res, authUser)) return;
+    const body = (req.body ?? {}) as Partial<MemoryStore>;
+    const result = mergeUserMemory(authUser.userId, body);
+    res.json(result);
   });
 
   router.post('/memory/rules', requireAuth, requirePermission('memory:create'), (req, res) => {
@@ -114,6 +122,14 @@ export function createUserDataRouter(): Router {
       return;
     }
     res.status(201).json({ record: rec });
+  });
+
+  router.post('/history/merge', requireAuth, requirePermission('history:create'), (req, res) => {
+    const authUser = getAuthUser(req)!;
+    if (rejectOwnerTampering(req, res, authUser)) return;
+    const body = (req.body ?? {}) as { records?: unknown };
+    const result = mergeUserHistory(authUser.userId, body.records);
+    res.json(result);
   });
 
   router.delete('/history/:id', requireAuth, requirePermission('history:delete'), (req, res) => {
@@ -205,23 +221,29 @@ export function createUserDataRouter(): Router {
   router.get('/staff-directory', requireAuth, requirePermission('staff:read'), (req, res) => {
     const authUser = getAuthUser(req)!;
     if (rejectOwnerTampering(req, res, authUser)) return;
-    const file = loadStaffDirectoryFile();
+    const details = resolveAuthoritativeStaffDetailsForUser(authUser.userId);
     res.json({
-      rawNames: file.rawNames,
-      updatedAt: file.updatedAt,
-      source: 'server-file',
+      rawNames: details.mergedRawNames,
+      referenceRawNames: details.referenceRawNames,
+      privateNames: details.privateNames,
+      conflicts: details.conflicts,
+      updatedAt: details.referenceUpdatedAt,
+      source: details.source,
     });
   });
 
   router.get('/staff', requireAuth, requirePermission('staff:read'), (req, res) => {
     const authUser = getAuthUser(req)!;
     if (rejectOwnerTampering(req, res, authUser)) return;
-    const ref = loadReferenceStaff();
-    const privateNames = loadUserPrivateStaff(authUser.userId);
+    const details = resolveAuthoritativeStaffDetailsForUser(authUser.userId);
     res.json({
-      referenceUpdatedAt: ref.updatedAt,
-      rawNames: resolveAuthoritativeStaffForUser(authUser.userId),
-      privateNames,
+      referenceUpdatedAt: details.referenceUpdatedAt,
+      rawNames: details.mergedRawNames,
+      referenceRawNames: details.referenceRawNames,
+      privateNames: details.privateNames,
+      acceptedPrivateNames: details.acceptedPrivateNames,
+      conflicts: details.conflicts,
+      source: details.source,
       canEditReference: hasPermission(authUser, 'staff:manage'),
     });
   });
@@ -232,7 +254,14 @@ export function createUserDataRouter(): Router {
     const body = (req.body ?? {}) as { rawNames?: unknown };
     const rawNames = typeof body.rawNames === 'string' ? body.rawNames : '';
     const saved = saveUserPrivateStaff(authUser.userId, rawNames);
-    res.json({ ok: true, updatedAt: saved.updatedAt });
+    const details = resolveAuthoritativeStaffDetailsForUser(authUser.userId);
+    res.json({
+      ok: true,
+      updatedAt: saved.updatedAt,
+      rawNames: details.mergedRawNames,
+      privateNames: details.privateNames,
+      conflicts: details.conflicts,
+    });
   });
 
   router.put('/staff/reference', requireAuth, requirePermission('staff:manage'), (req, res) => {
@@ -245,7 +274,14 @@ export function createUserDataRouter(): Router {
       return;
     }
     const saved = saveReferenceStaff(rawNames, authUser.userId);
-    res.json({ ok: true, updatedAt: saved.updatedAt });
+    const details = resolveAuthoritativeStaffDetailsForUser(authUser.userId);
+    res.json({
+      ok: true,
+      updatedAt: saved.updatedAt,
+      rawNames: details.mergedRawNames,
+      referenceRawNames: details.referenceRawNames,
+      conflicts: details.conflicts,
+    });
   });
 
   return router;

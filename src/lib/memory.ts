@@ -1,4 +1,5 @@
 import type {
+  HistoryRecord,
   MemoryStore,
   PendingRuleSuggestion,
   RuleConflict,
@@ -11,6 +12,74 @@ export const THEME_KEY = 'sadeed_theme_mode_v2';
 
 function memoryStorageKey(userId: string): string {
   return `sadeed_memory_v2:${userId || 'local'}`;
+}
+
+function preMigrationBackupKey(userId: string): string {
+  return `sadid_pre_sqlite_migration_backup_v1:${userId || 'local'}`;
+}
+
+export interface PreSqliteMigrationBackup {
+  backedUpAt: string;
+  userId: string;
+  memoryUser?: MemoryStore;
+  memoryLocal?: MemoryStore;
+  historyUser?: HistoryRecord[];
+  historyLocal?: HistoryRecord[];
+  customNames?: string;
+}
+
+export function createPreSqliteMigrationBackup(
+  userId: string,
+  snapshot: Omit<PreSqliteMigrationBackup, 'backedUpAt' | 'userId'>,
+): boolean {
+  try {
+    const key = preMigrationBackupKey(userId);
+    const existing = window.localStorage.getItem(key);
+    const hasAnyData = Boolean(
+      (snapshot.memoryUser &&
+        (snapshot.memoryUser.rules.length > 0 ||
+          snapshot.memoryUser.corrections.length > 0 ||
+          (snapshot.memoryUser.pendingSuggestions?.length ?? 0) > 0)) ||
+        (snapshot.memoryLocal &&
+          (snapshot.memoryLocal.rules.length > 0 ||
+            snapshot.memoryLocal.corrections.length > 0 ||
+            (snapshot.memoryLocal.pendingSuggestions?.length ?? 0) > 0)) ||
+        (snapshot.historyUser && snapshot.historyUser.length > 0) ||
+        (snapshot.historyLocal && snapshot.historyLocal.length > 0) ||
+        (snapshot.customNames && snapshot.customNames.trim().length > 0),
+    );
+    if (!hasAnyData) return false;
+    if (existing) {
+      // Preserve first pre-migration snapshot unless it was empty
+      try {
+        const parsed = JSON.parse(existing) as Partial<PreSqliteMigrationBackup>;
+        if (parsed && parsed.backedUpAt) return true;
+      } catch {
+        // overwrite corrupted entry
+      }
+    }
+    const payload: PreSqliteMigrationBackup = {
+      backedUpAt: new Date().toISOString(),
+      userId,
+      ...snapshot,
+    };
+    window.localStorage.setItem(key, JSON.stringify(payload));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function loadPreSqliteMigrationBackup(
+  userId: string,
+): PreSqliteMigrationBackup | null {
+  try {
+    const raw = window.localStorage.getItem(preMigrationBackupKey(userId));
+    if (!raw) return null;
+    return JSON.parse(raw) as PreSqliteMigrationBackup;
+  } catch {
+    return null;
+  }
 }
 
 export function normalizeMemoryStore(raw: Partial<MemoryStore> | null | undefined): MemoryStore {

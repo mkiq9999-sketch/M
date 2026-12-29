@@ -8,6 +8,7 @@ import {
   proofreadFreeTextField,
   proofreadGeneratedLetter,
 } from './arabicProofreader';
+import { runCentralVerificationGate } from './verificationGate';
 
 export const LEAVE_TYPES = ['براتب تام', 'بدون راتب'] as const;
 export type LeaveType = (typeof LEAVE_TYPES)[number];
@@ -231,9 +232,31 @@ export function buildOfficialLeaveLetterReport(input: LeaveLetterInput): {
 
   const assembled = `يرجى التفضل بالموافقة والإيعاز إلى قسم الشؤون الإدارية الموقر لإصدار أمر إداري بمنح السيد (${staffName}) إجازة ${input.leaveType} ${durationPhrase}، اعتباراً من تاريخ (${dateDisplay})، وذلك ${reasonClause}، مع التقدير.`;
   const report = proofreadGeneratedLetter(assembled, protectedTokens, true);
-  return {
+  const gateCheck = runCentralVerificationGate({
+    source: 'admin_leave',
+    intent: 'write',
     text: report.text,
-    warnings: report.warnings,
+    selectedStaff: input.selectedStaff
+      ? [
+          {
+            name: input.selectedStaff.name,
+            employeeId: input.selectedStaff.employeeId,
+            needsReview: input.selectedStaff.needsReview,
+          },
+        ]
+      : undefined,
+    expectedFacts:
+      dateDisplay !== '(…/…/…)' ? { dates: [dateDisplay] } : undefined,
+    protectedTokens,
+  });
+
+  const combinedWarnings = Array.from(
+    new Set([...report.warnings, ...gateCheck.warnings, ...gateCheck.issues]),
+  );
+
+  return {
+    text: gateCheck.finalText || report.text,
+    warnings: combinedWarnings,
   };
 }
 

@@ -14,6 +14,7 @@ import {
   proofreadFreeTextField,
   proofreadGeneratedLetter,
 } from './arabicProofreader.ts';
+import { runCentralVerificationGate } from './verificationGate.ts';
 
 export interface GovernorateOption {
   label: string;
@@ -406,15 +407,54 @@ export function buildOfficialDispatchLetter(
     false,
   );
 
+  const gateCheck = runCentralVerificationGate({
+    source: 'admin_dispatch',
+    intent: 'write',
+    text: proofreadFinal.text,
+    qtype: 'إيفاد',
+    dispatch: {
+      ...dateCalc,
+      isDispatch: true,
+      verifiedInclusiveDays: dateCalc.durationDays,
+      conflict: false,
+      missingDeparture: false,
+    },
+    selectedStaff: resolvedDelegates.map((d) => ({
+      name: d.entry.name,
+      employeeId: d.entry.employeeId,
+      needsReview: d.entry.needsReview,
+      roleTitle: d.role,
+    })),
+    expectedFacts: {
+      dates: [
+        dateCalc.departure.dateFormatted,
+        ...(dateCalc.returnDate ? [dateCalc.returnDate.dateFormatted] : []),
+      ],
+      weekdays: [dateCalc.departure.weekdayName],
+      governorates: effectiveGovList.map((g) => stripGovernoratePrefix(g)).filter(Boolean),
+    },
+    protectedTokens,
+  });
+
   const allWarnings = Array.from(
-    new Set([...warnings, ...proofreadFinal.warnings]),
+    new Set([...warnings, ...proofreadFinal.warnings, ...gateCheck.warnings]),
   );
+
+  if (!gateCheck.passed) {
+    return {
+      valid: false,
+      errors: gateCheck.issues,
+      warnings: allWarnings,
+      letterText: '',
+      dateCalculation: dateCalc,
+    };
+  }
 
   return {
     valid: true,
     errors: [],
     warnings: allWarnings,
-    letterText: proofreadFinal.text,
+    letterText: gateCheck.finalText,
     dateCalculation: dateCalc,
   };
 }

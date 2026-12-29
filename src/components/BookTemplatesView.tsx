@@ -495,6 +495,11 @@ export function BookTemplatesView({
       if (saved) {
         setLetterSavedBanner(true);
         showNotice('ok', 'تم حفظ الكتاب النهائي في سجل الكتب المنشأة.');
+      } else {
+        showNotice(
+          'err',
+          'تعذّر حفظ الكتاب في السجل؛ تحقق من اجتياز النص لبوابة التدقيق وصحة الأرقام والمبالغ.',
+        );
       }
     } finally {
       setSavingLetter(false);

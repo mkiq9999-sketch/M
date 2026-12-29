@@ -469,14 +469,24 @@ export function saveTemplatesStore(data: TemplatesStoreData): void {
   ];
 
   withTransaction((db) => {
-    db.exec('DELETE FROM book_templates;');
-    const insert = db.prepare(
-      `INSERT INTO book_templates
+    const incomingIds = new Set(normalizedTemplates.map((t) => t.id));
+    const existingRows = db
+      .prepare(`SELECT id FROM book_templates`)
+      .all() as unknown as Array<{ id: string }>;
+    const deleteStmt = db.prepare(`DELETE FROM book_templates WHERE id = ?`);
+    for (const row of existingRows) {
+      if (!incomingIds.has(row.id)) {
+        deleteStmt.run(row.id);
+      }
+    }
+
+    const upsert = db.prepare(
+      `INSERT OR REPLACE INTO book_templates
          (id, sort_order, data_json, owner_id, created_at, updated_at)
        VALUES (?, ?, ?, ?, ?, ?)`,
     );
     normalizedTemplates.forEach((t, idx) => {
-      insert.run(
+      upsert.run(
         t.id,
         idx,
         JSON.stringify(t),
@@ -527,14 +537,24 @@ export function loadGeneratedLetters(): GeneratedLetterRecord[] {
 export function saveGeneratedLetters(records: GeneratedLetterRecord[]): void {
   const normalized = records.slice(0, 500).map(withPrivateLetterDefaults);
   withTransaction((db) => {
-    db.exec('DELETE FROM generated_letters;');
-    const insert = db.prepare(
-      `INSERT INTO generated_letters
+    const incomingIds = new Set(normalized.map((rec) => rec.id));
+    const existingRows = db
+      .prepare(`SELECT id FROM generated_letters`)
+      .all() as unknown as Array<{ id: string }>;
+    const deleteStmt = db.prepare(`DELETE FROM generated_letters WHERE id = ?`);
+    for (const row of existingRows) {
+      if (!incomingIds.has(row.id)) {
+        deleteStmt.run(row.id);
+      }
+    }
+
+    const upsert = db.prepare(
+      `INSERT OR REPLACE INTO generated_letters
          (id, sort_order, data_json, owner_id, created_at)
        VALUES (?, ?, ?, ?, ?)`,
     );
     normalized.forEach((rec, idx) => {
-      insert.run(
+      upsert.run(
         rec.id,
         idx,
         JSON.stringify(rec),

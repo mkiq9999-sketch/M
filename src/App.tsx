@@ -3,6 +3,7 @@ import { parseStaffList } from './lib/retrieval';
 import type { BaghdadNow } from './lib/baghdadTime';
 import {
   createPendingSuggestion,
+  createPreSqliteMigrationBackup,
   loadCustomNames,
   loadMemory,
   MAX_RULES,
@@ -18,6 +19,11 @@ import {
   saveHistory,
 } from './lib/historyStore';
 import {
+  extractPrivateStaffDelta,
+  mergeHistoryRecordsSafe,
+  mergeMemoryStoresSafe,
+} from './lib/userSync';
+import {
   applyCustomThemeToDocument,
   DEFAULT_THEME_CONFIG,
   loadCustomTheme,
@@ -26,6 +32,7 @@ import {
 } from './lib/theme';
 import { loadProcessingMode, saveProcessingMode } from './lib/manualPrompt';
 import { proofreadArabicOutput } from './lib/arabicProofreader';
+import { runCentralVerificationGate } from './lib/verificationGate';
 import {
   BOOK_TEMPLATE_DEFAULT_CATEGORIES,
   type ActiveView,
@@ -123,11 +130,18 @@ export default function App() {
   const [vehicles, setVehicles] = useState<VehicleRecord[]>([]);
   const [staffSectionTarget, setStaffSectionTarget] = useState<'staff' | 'vehicles'>('staff');
   const [staffSectionNonce, setStaffSectionNonce] = useState(0);
+  const [referenceStaffRawNames, setReferenceStaffRawNames] = useState('');
+  const referenceStaffRef = useRef('');
+  const staffSyncTimerRef = useRef<number | null>(null);
+  const memorySyncChainRef = useRef<Promise<void>>(Promise.resolve());
 
-  // Abort any in-flight request when the app unmounts
+  // Abort any in-flight request or pending staff sync timer when the app unmounts
   useEffect(() => {
     return () => {
       activeAbortRef.current?.abort();
+      if (staffSyncTimerRef.current !== null) {
+        window.clearTimeout(staffSyncTimerRef.current);
+      }
     };
   }, []);
 
@@ -214,21 +228,26 @@ export default function App() {
   );
 
   const loadBookTemplatesModule = useCallback(async () => {
-    if (!authStatus?.authenticated) return;
+    if (!authStatus?.authenticated || !authStatus.user?.id) return;
+    const activeUserId = authStatus.user.id;
     setLoadingBookTemplates(true);
     try {
       const headers = authHeaders(false);
-      const [tplRes, letRes, vehRes, staffRes] = await Promise.all([
+      const [tplRes, letRes, vehRes, staffRes, memRes, histRes] = await Promise.all([
         fetch('/api/book-templates', { cache: 'no-store', headers }),
         fetch('/api/generated-letters', { cache: 'no-store', headers }),
         fetch('/api/vehicles', { cache: 'no-store', headers }),
-        fetch('/api/staff-directory', { cache: 'no-store', headers }),
+        fetch('/api/staff', { cache: 'no-store', headers }),
+        fetch('/api/memory', { cache: 'no-store', headers }),
+        fetch('/api/history', { cache: 'no-store', headers }),
       ]);
       if (
         tplRes.status === 401 ||
         letRes.status === 401 ||
         vehRes.status === 401 ||
-        staffRes.status === 401
+        staffRes.status === 401 ||
+        memRes.status === 401 ||
+        histRes.status === 401
       ) {
         setSessionToken(null);
         await refreshAuthStatus(null);
@@ -250,18 +269,101 @@ export default function App() {
         const data = (await vehRes.json()) as { vehicles?: VehicleRecord[] };
         if (Array.isArray(data.vehicles)) setVehicles(data.vehicles);
       }
+
+      // Snapshot localStorage BEFORE any merge/sync with SQLite
+      const localMemUser = loadMemory(activeUserId).memory;
+      const localMemGuest = loadMemory('local').memory;
+      const localHistUser = loadHistory(activeUserId);
+      const localHistGuest = loadHistory('local');
+      const localCustomNames = loadCustomNames('');
+      createPreSqliteMigrationBackup(activeUserId, {
+        memoryUser: localMemUser,
+        memoryLocal: localMemGuest,
+        historyUser: localHistUser,
+        historyLocal: localHistGuest,
+        customNames: localCustomNames,
+      });
+
       if (staffRes.ok) {
-        const data = (await staffRes.json()) as { rawNames?: string };
-        if (typeof data.rawNames === 'string' && data.rawNames.trim()) {
-          setRawNames(data.rawNames);
+        const data = (await staffRes.json()) as {
+          rawNames?: string;
+          referenceRawNames?: string;
+        };
+        if (typeof data.referenceRawNames === 'string') {
+          referenceStaffRef.current = data.referenceRawNames;
+          setReferenceStaffRawNames(data.referenceRawNames);
         }
+        if (typeof data.rawNames === 'string') {
+          setRawNames(data.rawNames);
+          saveCustomNames(data.rawNames);
+        }
+      }
+
+      if (memRes.ok) {
+        const memData = (await memRes.json()) as { memory?: MemoryStore };
+        const serverMem: MemoryStore = memData.memory ?? {
+          corrections: [],
+          rules: [],
+          pendingSuggestions: [],
+          conflicts: [],
+        };
+        const combinedLocalMem = mergeMemoryStoresSafe(localMemUser, localMemGuest).merged;
+        const comparison = mergeMemoryStoresSafe(serverMem, combinedLocalMem, {
+          maxRules: MAX_RULES,
+        });
+
+        let authoritativeMem = serverMem;
+        if (comparison.changedFromServer) {
+          const mergeRes = await fetch('/api/memory/merge', {
+            method: 'POST',
+            headers: authHeaders(true),
+            body: JSON.stringify(combinedLocalMem),
+          });
+          if (mergeRes.ok) {
+            const mergePayload = (await mergeRes.json()) as { memory?: MemoryStore };
+            if (mergePayload.memory) authoritativeMem = mergePayload.memory;
+          } else {
+            authoritativeMem = comparison.merged;
+          }
+        }
+        setMemory(authoritativeMem);
+        setMemoryPersistent(saveMemory(authoritativeMem, activeUserId));
+      }
+
+      if (histRes.ok) {
+        const histData = (await histRes.json()) as { records?: HistoryRecord[] };
+        const serverHist = Array.isArray(histData.records) ? histData.records : [];
+        const combinedLocalHist = mergeHistoryRecordsSafe(
+          localHistUser,
+          localHistGuest,
+        ).merged;
+        const comparison = mergeHistoryRecordsSafe(serverHist, combinedLocalHist);
+
+        let authoritativeHist = serverHist;
+        if (comparison.changedFromServer && combinedLocalHist.length > 0) {
+          const mergeRes = await fetch('/api/history/merge', {
+            method: 'POST',
+            headers: authHeaders(true),
+            body: JSON.stringify({ records: combinedLocalHist }),
+          });
+          if (mergeRes.ok) {
+            const mergePayload = (await mergeRes.json()) as { records?: HistoryRecord[] };
+            if (Array.isArray(mergePayload.records)) {
+              authoritativeHist = mergePayload.records;
+            }
+          } else {
+            authoritativeHist = comparison.merged;
+          }
+        }
+        setHistoryRecords(authoritativeHist);
+        saveHistory(activeUserId, authoritativeHist);
       }
     } catch {
       // Keep UI responsive offline
     } finally {
       setLoadingBookTemplates(false);
     }
-  }, [authHeaders, authStatus?.authenticated, refreshAuthStatus]);
+  }, [authHeaders, authStatus?.authenticated, authStatus?.user?.id, refreshAuthStatus]);
 
   useEffect(() => {
     void loadBookTemplatesModule();
@@ -322,6 +424,19 @@ export default function App() {
     setMemory(next);
     const ok = saveMemory(next, userKey);
     setMemoryPersistent(ok);
+    if (authStatus?.authenticated && sessionToken) {
+      memorySyncChainRef.current = memorySyncChainRef.current.then(async () => {
+        try {
+          await fetch('/api/memory', {
+            method: 'PUT',
+            headers: authHeaders(true),
+            body: JSON.stringify(next),
+          });
+        } catch {
+          // Keep local copy safely when offline
+        }
+      });
+    }
     return ok;
   }
 
@@ -342,11 +457,54 @@ export default function App() {
   function handleNamesChange(value: string) {
     setRawNames(value);
     saveCustomNames(value);
+
+    if (!authStatus?.authenticated || !sessionToken) return;
+    if (staffSyncTimerRef.current !== null) {
+      window.clearTimeout(staffSyncTimerRef.current);
+    }
+    staffSyncTimerRef.current = window.setTimeout(async () => {
+      staffSyncTimerRef.current = null;
+      try {
+        const isOwner = authStatus?.user?.role === 'owner';
+        if (isOwner) {
+          const cleanRefText = value.split(/\n# إضافات خاصة بالمستخدم\n/)[0].trim();
+          if (!cleanRefText) return;
+          const res = await fetch('/api/staff/reference', {
+            method: 'PUT',
+            headers: authHeaders(true),
+            body: JSON.stringify({ rawNames: cleanRefText }),
+          });
+          if (res.ok) {
+            const data = (await res.json()) as {
+              referenceRawNames?: string;
+            };
+            if (typeof data.referenceRawNames === 'string') {
+              referenceStaffRef.current = data.referenceRawNames;
+              setReferenceStaffRawNames(data.referenceRawNames);
+            }
+          }
+        } else {
+          const refText = referenceStaffRef.current || referenceStaffRawNames;
+          const privateDelta = extractPrivateStaffDelta(value, refText);
+          await fetch('/api/staff/private', {
+            method: 'PUT',
+            headers: authHeaders(true),
+            body: JSON.stringify({ rawNames: privateDelta }),
+          });
+        }
+      } catch {
+        // Keep responsive offline
+      }
+    }, 650);
   }
 
   async function handleResetDefaultNames() {
+    if (staffSyncTimerRef.current !== null) {
+      window.clearTimeout(staffSyncTimerRef.current);
+      staffSyncTimerRef.current = null;
+    }
     try {
-      const res = await fetch('/api/staff-directory', {
+      const res = await fetch('/api/staff', {
         cache: 'no-store',
         headers: authHeaders(false),
       });
@@ -356,7 +514,14 @@ export default function App() {
         return;
       }
       if (!res.ok) return;
-      const data = (await res.json()) as { rawNames?: string };
+      const data = (await res.json()) as {
+        rawNames?: string;
+        referenceRawNames?: string;
+      };
+      if (typeof data.referenceRawNames === 'string') {
+        referenceStaffRef.current = data.referenceRawNames;
+        setReferenceStaffRawNames(data.referenceRawNames);
+      }
       if (typeof data.rawNames === 'string' && data.rawNames.trim()) {
         setRawNames(data.rawNames);
         saveCustomNames(data.rawNames);
@@ -525,7 +690,13 @@ export default function App() {
         headers: authHeaders(true),
         body: JSON.stringify(payload),
       });
-      if (!res.ok) return null;
+      if (!res.ok) {
+        const errPayload = (await res.json().catch(() => null)) as { error?: string } | null;
+        setStorageNotice(
+          errPayload?.error || 'تعذّر حفظ الكتاب في السجل لوجود مخالفة في بوابة التحقق.',
+        );
+        return null;
+      }
       const data = (await res.json()) as { letter?: GeneratedLetterRecord };
       if (data.letter) {
         setGeneratedLetters((prev) => [data.letter!, ...prev]);
@@ -822,7 +993,7 @@ export default function App() {
     setAssistantWarnings([]);
   }
 
-  // History handlers (30-item cap, per-user, backup restore)
+  // History handlers (30-item cap, per-user SQLite + local cache, backup restore)
   function recordHistoryEntry(entry: Omit<HistoryRecord, 'id' | 'timestamp'>) {
     const item: HistoryRecord = {
       id: 'H' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5),
@@ -836,6 +1007,15 @@ export default function App() {
     } else {
       setStorageNotice(res.error || 'تعذّر حفظ السجل.');
     }
+    if (authStatus?.authenticated && sessionToken) {
+      void fetch('/api/history', {
+        method: 'POST',
+        headers: authHeaders(true),
+        body: JSON.stringify(item),
+      }).catch(() => {
+        // Offline cache already holds the record
+      });
+    }
   }
 
   function handleDeleteHistoryRecord(id: string) {
@@ -846,6 +1026,14 @@ export default function App() {
     } else {
       setStorageNotice(res.error || 'تعذّر حذف العنصر.');
     }
+    if (authStatus?.authenticated && sessionToken) {
+      void fetch(`/api/history/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        headers: authHeaders(false),
+      }).catch(() => {
+        // Ignore offline errors safely
+      });
+    }
   }
 
   function handleClearHistoryAll() {
@@ -855,6 +1043,14 @@ export default function App() {
       setStorageNotice('');
     } else {
       setStorageNotice(res.error || 'تعذّر مسح السجل.');
+    }
+    if (authStatus?.authenticated && sessionToken) {
+      void fetch('/api/history', {
+        method: 'DELETE',
+        headers: authHeaders(false),
+      }).catch(() => {
+        // Ignore offline errors safely
+      });
     }
   }
 
@@ -871,6 +1067,15 @@ export default function App() {
     } else {
       setStorageNotice(res.error || 'تعذّرت استعادة النسخة الاحتياطية.');
     }
+    if (authStatus?.authenticated && sessionToken) {
+      void fetch('/api/history/merge', {
+        method: 'POST',
+        headers: authHeaders(true),
+        body: JSON.stringify({ records: backup }),
+      }).catch(() => {
+        // Ignore offline errors safely
+      });
+    }
   }
 
   function handleReopenHistoryRecord(record: HistoryRecord) {
@@ -886,24 +1091,45 @@ export default function App() {
   function handleManualApply(body: string, summary: string) {
     const rawBody = body.trim();
     const rawSummary = summary.trim();
-    const bodyProofReport = rawBody
-      ? proofreadArabicOutput(rawBody, {
-          mode: 'letter',
-          addTerminalPunctuation: true,
-        })
-      : null;
-    const trimmedBody = bodyProofReport ? bodyProofReport.text : '';
+    if (!rawBody) {
+      setCorrectedText('');
+      setSummaryText('');
+      setIsGeneralQuestion(false);
+      setError('النص الناتج فارغ؛ يرجى إدخال أو لصق نص صالح أولاً.');
+      setAssistantWarnings([]);
+      return;
+    }
+
+    const gateCheck = runCentralVerificationGate({
+      source: 'manual',
+      intent: 'refine',
+      text: rawBody,
+      userRequest: originalText.trim() || rawBody,
+      rawNames,
+    });
+
     const trimmedSummary = rawSummary
       ? proofreadArabicOutput(rawSummary, {
           mode: 'general',
           addTerminalPunctuation: false,
         }).text
       : '';
+
+    if (!gateCheck.passed) {
+      setError(
+        gateCheck.issues.join(' • ') ||
+          'رُفض اعتماد النص اليدوي لوجود أخطاء جوهرية تمنع التحقق.',
+      );
+      setAssistantWarnings(gateCheck.warnings);
+      return;
+    }
+
+    const trimmedBody = gateCheck.finalText;
     setCorrectedText(trimmedBody);
     setSummaryText(trimmedSummary);
     setIsGeneralQuestion(false);
     setError('');
-    setAssistantWarnings(bodyProofReport?.warnings ?? []);
+    setAssistantWarnings(gateCheck.warnings);
     if (trimmedBody) {
       recordHistoryEntry({
         operationType: 'نسخ يدوي',
@@ -930,7 +1156,7 @@ export default function App() {
     activeAbortRef.current = controller;
     const reqSeq = ++requestSeqRef.current;
 
-    const CLIENT_TIMEOUT_MS = 48_000;
+    const CLIENT_TIMEOUT_MS = 85_000;
     let didTimeout = false;
     const timeoutId = window.setTimeout(() => {
       didTimeout = true;
@@ -944,12 +1170,6 @@ export default function App() {
       !isGeneralQuestion && correctedText.trim().length > 20
         ? correctedText.trim()
         : '';
-
-    // Send ONLY active rules to the AI engine
-    const activeMemoryPayload: MemoryStore = {
-      corrections: memory.corrections,
-      rules: memory.rules.filter((r) => (r.status ?? 'active') === 'active'),
-    };
 
     try {
       const headers: Record<string, string> = {
@@ -966,7 +1186,6 @@ export default function App() {
         body: JSON.stringify({
           userRequest: trimmed,
           history: chatHistory,
-          memory: activeMemoryPayload,
           previousLetter,
           quickAction,
         }),

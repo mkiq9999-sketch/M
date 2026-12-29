@@ -2,8 +2,12 @@ import { DATE_RULES, type resolveBaghdadDates } from '../../src/lib/baghdadTime.
 import {
   buildPositionReportPromptBlock,
   buildUnifiedTaskInstructions,
+  classifyInternalTask,
+  detectRequestCategory,
+  detectRequestType,
   normalizeArabic,
   type ConversationThreadAnalysis,
+  type RequestAnalysisResult,
   type TaskClassification,
   type TaskIntent,
   type resolveStaffMentions,
@@ -18,18 +22,102 @@ export interface HistoryMessage {
   content: string;
 }
 
-export function buildVehiclePromptBlock(vehicles: VehicleRecord[], text: string): string {
-  if (!vehicles || vehicles.length === 0) return '';
+export interface VehicleInjectionContext {
+  intent: TaskIntent;
+  internalTask: TaskClassification['internalTask'];
+  qcat?: string | null;
+  qtype?: string;
+  userRequest: string;
+  previousLetter?: string;
+  vehicles: VehicleRecord[];
+}
+
+const EXPLICIT_VEHICLE_TRANSPORT_REGEX =
+  /(?:^|\s)(?:سائق|السائق|عجله|عجلات|سياره|سيارات|السياره|باص|كوستر|ستاركس|مرقمه|نوع العجله|رقم اللوحه|نقل الموفدين|مركبه)(?=\s|$)/;
+
+function findMentionedVehicles(vehicles: VehicleRecord[], text: string): VehicleRecord[] {
   const normText = normalizeArabic(text).replace(/[\s\-_/\\]+/g, '');
-  const mentioned = vehicles.filter((v) => {
+  return vehicles.filter((v) => {
     const normPlate = normalizeVehiclePlate(v.plateNumber);
-    const normType = normalizeArabic(v.vehicleType || '');
+    const normType = normalizeArabic(v.vehicleType || '').replace(/\s+/g, '');
     return (
       (normPlate && normText.includes(normPlate)) ||
-      (normType && normText.includes(normType.replace(/\s+/g, '')))
+      (normType && normType.length >= 3 && normText.includes(normType))
     );
   });
+}
 
+export function shouldInjectVehiclesForTask(ctx: VehicleInjectionContext): boolean {
+  if (!ctx.vehicles || ctx.vehicles.length === 0) return false;
+  if (ctx.internalTask === 'fix') return false;
+  if (
+    ctx.internalTask === 'general_chat' ||
+    ctx.internalTask === 'administrative_qa' ||
+    ctx.internalTask === 'cliche_search' ||
+    ctx.internalTask === 'clarification_needed' ||
+    ctx.intent === 'question'
+  ) {
+    return false;
+  }
+
+  const scanText =
+    ctx.intent === 'followup' && ctx.previousLetter
+      ? `${ctx.userRequest}\n${ctx.previousLetter}`
+      : ctx.userRequest;
+
+  const normScan = normalizeArabic(scanText);
+  const hasExplicitTransportCue =
+    EXPLICIT_VEHICLE_TRANSPORT_REGEX.test(normScan) ||
+    findMentionedVehicles(ctx.vehicles, scanText).length > 0;
+
+  if (hasExplicitTransportCue) return true;
+
+  const qcat = ctx.qcat ?? null;
+  const qtype = ctx.qtype ?? 'عام';
+
+  if (qtype === 'إيفاد') return true;
+  if (qtype === 'تمديد' && qcat === 'الإيفادات') return true;
+  if (qcat === 'الإيفادات' && (qtype === 'عام' || qtype === 'إيفاد')) return true;
+
+  return false;
+}
+
+export function buildVehiclePromptBlock(
+  vehicles: VehicleRecord[],
+  text: string,
+  context?: Partial<VehicleInjectionContext>,
+): string {
+  if (!vehicles || vehicles.length === 0) return '';
+
+  let effectiveCtx: VehicleInjectionContext;
+  if (context && context.intent && context.internalTask) {
+    effectiveCtx = {
+      intent: context.intent,
+      internalTask: context.internalTask,
+      qcat: context.qcat,
+      qtype: context.qtype,
+      userRequest: context.userRequest ?? text,
+      previousLetter: context.previousLetter,
+      vehicles,
+    };
+  } else {
+    const cls = classifyInternalTask(text, [], false);
+    effectiveCtx = {
+      intent: context?.intent ?? cls.mappedIntent,
+      internalTask: context?.internalTask ?? cls.internalTask,
+      qcat: context?.qcat ?? detectRequestCategory(text),
+      qtype: context?.qtype ?? detectRequestType(text),
+      userRequest: context?.userRequest ?? text,
+      previousLetter: context?.previousLetter,
+      vehicles,
+    };
+  }
+
+  if (!shouldInjectVehiclesForTask(effectiveCtx)) {
+    return '';
+  }
+
+  const mentioned = findMentionedVehicles(vehicles, text);
   const targetList = mentioned.length > 0 ? mentioned : vehicles.slice(0, 5);
   return [
     'دليل عجلات القسم المعتمدة والمتاحة رسمياً للاستخدام في الإيفادات والمهام الإدارية:',
@@ -106,11 +194,13 @@ export function buildGenerationSystemPrompt(params: {
   previousLetter: string;
   threadAnalysis: ConversationThreadAnalysis;
   positionScope: ReturnType<typeof import('../../src/lib/assistantEngine.ts').detectPositionReportScope>;
+  requestAnalysis?: RequestAnalysisResult;
 }): string {
   const intentRule = buildUnifiedTaskInstructions(params.taskClassification, {
     previousLetter: params.previousLetter,
     thread: params.threadAnalysis,
     positionScope: params.positionScope,
+    requestAnalysis: params.requestAnalysis,
   });
 
   if (params.taskClassification.internalTask === 'fix' || params.isGeneral) {

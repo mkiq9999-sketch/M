@@ -2,7 +2,9 @@ import 'dotenv/config';
 import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { EXAMPLES } from './src/data/knowledgeBase.ts';
 import { getBaghdadNow } from './src/lib/baghdadTime.ts';
+import { warmKnowledgeBaseIndex } from './src/lib/retrieval.ts';
 import { bootstrapInitialOwnerFromEnv } from './server/auth.ts';
 import {
   AI_MODELS,
@@ -31,6 +33,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 export function createApp(opts?: { ownerEnvConfiguredAtStartup?: boolean }) {
+  warmKnowledgeBaseIndex(EXAMPLES);
   const ownerEnvConfigured =
     opts?.ownerEnvConfiguredAtStartup ??
     Boolean(process.env.OWNER_INITIAL_PASSWORD?.trim());
