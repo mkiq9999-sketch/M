@@ -7,7 +7,71 @@ import type {
 } from '../types.ts';
 import type { DateResolutionReport, DispatchCalculation } from './baghdadTime.ts';
 
+export type InternalTaskType =
+  | 'fix'                   // 1. تصحيح إملائي ونحوي فقط
+  | 'refine'                // 2. تحسين الصياغة الإدارية
+  | 'write'                 // 3. إعداد كتاب رسمي
+  | 'administrative_qa'     // 4. الإجابة عن سؤال إداري
+  | 'followup'              // 5. إعداد أو استكمال كتاب سابق
+  | 'cliche_search'         // 6. البحث عن كليشة أو قاعدة إدارية
+  | 'general_chat'          // 7. محادثة أو استفسار عام
+  | 'incoming_analysis'     // 8. تحليل نص أو كتاب وارد
+  | 'context_continuation'; // 9. تنفيذ طلب مرتبط بسياق سابق
+
 export type TaskIntent = 'write' | 'fix' | 'refine' | 'followup' | 'question';
+
+export function mapInternalTaskToIntent(task: InternalTaskType): TaskIntent {
+  switch (task) {
+    case 'fix':
+      return 'fix';
+    case 'refine':
+      return 'refine';
+    case 'write':
+      return 'write';
+    case 'followup':
+      return 'followup';
+    case 'context_continuation':
+      return 'write';
+    case 'administrative_qa':
+    case 'cliche_search':
+    case 'general_chat':
+      return 'question';
+    case 'incoming_analysis':
+      return 'write';
+  }
+}
+
+export interface ConversationHistoryMessage {
+  role: 'user' | 'assistant';
+  content: string;
+}
+
+export interface ConversationThreadAnalysis {
+  activeTopic: string | null;
+  activeType: string | null;
+  destination: string | null;
+  staffPhrases: string[];
+  durationDays: number | null;
+  durationPhrase: string | null;
+  purpose: string | null;
+  vehiclePhrase: string | null;
+  isTopicSwitch: boolean;
+  isContinuation: boolean;
+  accumulatedRequest: string;
+  previousLetter: string;
+  summaryOfSlots: string;
+}
+
+export interface TaskClassification {
+  internalTask: InternalTaskType;
+  mappedIntent: TaskIntent;
+  confidence: number;
+  detectedCategory: string | null;
+  detectedType: string;
+  isConversationalContinuation: boolean;
+  isGeneralQuestion: boolean;
+  reasoningSummary: string;
+}
 
 export type PositionReportScope = 'both' | 'managers' | 'staff';
 
@@ -147,96 +211,492 @@ export function detectRequestType(req: string): string {
 }
 
 // ---------------------------------------------------------------------------
-// Intent Classification (Strict separation: fix vs write vs refine vs followup vs question)
+// 9-Category Internal Task Classification & Conversational Thread Engine
 // ---------------------------------------------------------------------------
+
+export const IRAQI_PROVINCES = [
+  'بغداد',
+  'بابل',
+  'النجف',
+  'النجف الأشرف',
+  'كربلاء',
+  'كربلاء المقدسة',
+  'البصرة',
+  'نينوى',
+  'أربيل',
+  'ميسان',
+  'ذي قار',
+  'المثنى',
+  'الديوانية',
+  'القادسية',
+  'صلاح الدين',
+  'ديالى',
+  'الأنبار',
+  'كركوك',
+  'واسط',
+  'دهوك',
+  'السليمانية',
+  'عين التمر',
+];
+
+export function extractDestinationProvince(text: string): string | null {
+  const norm = normalizeArabic(text);
+  for (const prov of IRAQI_PROVINCES) {
+    const pNorm = normalizeArabic(prov);
+    if (norm.includes(pNorm)) {
+      return prov.replace(/\s*(المقدسة|الأشرف)$/, '');
+    }
+  }
+  return null;
+}
+
+export function extractDurationExpression(text: string): { days: number; phrase: string } | null {
+  const norm = normalizeArabic(text);
+  if (/(لمده يوم واحد|يوم واحد|يوم فقط)/.test(norm)) {
+    return { days: 1, phrase: 'يوم واحد' };
+  }
+  if (/(لمده يومين|يومين|يومان)/.test(norm)) {
+    return { days: 2, phrase: 'يومين' };
+  }
+  if (/(ثلاثه ايام|ثلاث ايام)/.test(norm)) {
+    return { days: 3, phrase: 'ثلاثة أيام' };
+  }
+  if (/(اربعه ايام|اربع ايام)/.test(norm)) {
+    return { days: 4, phrase: 'أربعة أيام' };
+  }
+  if (/(خمسه ايام|خمس ايام)/.test(norm)) {
+    return { days: 5, phrase: 'خمسة أيام' };
+  }
+  if (/(سته ايام|ست ايام)/.test(norm)) {
+    return { days: 6, phrase: 'ستة أيام' };
+  }
+  if (/(سبعه ايام|سبع ايام|اسبوع)/.test(norm)) {
+    return { days: 7, phrase: 'سبعة أيام' };
+  }
+  const digitMatch = norm.match(/(?:لمده\s*)?(\d+)\s*(?:ايام|يوم)/);
+  if (digitMatch) {
+    const num = Number.parseInt(digitMatch[1], 10);
+    if (num > 0 && num <= 100) {
+      return { days: num, phrase: `${num} أيام` };
+    }
+  }
+  return null;
+}
+
+export function extractPurposeExpression(text: string): string | null {
+  const norm = normalizeArabic(text);
+  const m = norm.match(/(?:لغرض|الغرض|بسبب|بمناسبه|المشاركه في|لالقاء|لاقامة|لتغطية|زياره)\s+([^\n.،]+)/);
+  if (m && m[1].trim().length >= 3) {
+    // Return original phrasing slice corresponding to purpose
+    const rawMatch = text.match(/(?:لغرض|الغرض|بسبب|بمناسبة|المشاركة في|لإلقاء|لإقامة|لتغطية|زيارة)\s+([^\n.،]+)/i);
+    return rawMatch ? rawMatch[1].trim() : m[1].trim();
+  }
+  return null;
+}
+
+export function analyzeConversationThread(
+  currentRequest: string,
+  history: ConversationHistoryMessage[] = [],
+  previousLetter = '',
+): ConversationThreadAnalysis {
+  const q = normalizeArabic(currentRequest.trim());
+  const hasHistory = Array.isArray(history) && history.length > 0;
+
+  // 1. Detect if the user explicitly triggered a fresh command or topic switch
+  const isExplicitNewCommand =
+    /^(تصحيح فقط|صحح فقط|تدقيق املائي فقط|تدقيق املائي|حسن الصياغة|تحسين الصياغة|باشر|انفك|المواقف|موقف|موقف يومي|سويلي كتاب|سوي كتاب|سو كتاب|اريد كتاب|اكتب كتاب|عمل صادر|كتاب شكر|تاييد|شكر وتقدير|ما هي عاصمة|من انت|شكرا)\b/i.test(
+      q,
+    ) ||
+    currentRequest.includes('تصحيح فقط') ||
+    currentRequest.includes('حسن الصياغة');
+
+  // If explicit new command, start clean thread
+  if (isExplicitNewCommand || !hasHistory) {
+    const dest = extractDestinationProvince(currentRequest);
+    const dur = extractDurationExpression(currentRequest);
+    const purp = extractPurposeExpression(currentRequest);
+    return {
+      activeTopic: detectRequestCategory(currentRequest),
+      activeType: detectRequestType(currentRequest),
+      destination: dest,
+      staffPhrases: [],
+      durationDays: dur ? dur.days : null,
+      durationPhrase: dur ? dur.phrase : null,
+      purpose: purp,
+      vehiclePhrase: null,
+      isTopicSwitch: isExplicitNewCommand && hasHistory,
+      isContinuation: false,
+      accumulatedRequest: currentRequest.trim(),
+      previousLetter: previousLetter.trim(),
+      summaryOfSlots: '',
+    };
+  }
+
+  // 2. Scan recent conversation history in chronological order
+  let detectedTopic: string | null = null;
+  let detectedType = 'عام';
+  let activeDestination: string | null = null;
+  const staffPhrases: string[] = [];
+  let durationDays: number | null = null;
+  let durationPhrase: string | null = null;
+  let activePurpose: string | null = null;
+  let activeVehicle: string | null = null;
+
+  for (const msg of history.slice(-10)) {
+    if (msg.role !== 'user') continue;
+    const cat = detectRequestCategory(msg.content);
+    if (cat && cat !== 'عام') detectedTopic = cat;
+    const typ = detectRequestType(msg.content);
+    if (typ && typ !== 'عام') detectedType = typ;
+
+    const dest = extractDestinationProvince(msg.content);
+    if (dest) activeDestination = dest;
+
+    const dur = extractDurationExpression(msg.content);
+    if (dur) {
+      durationDays = dur.days;
+      durationPhrase = dur.phrase;
+    }
+
+    const purp = extractPurposeExpression(msg.content);
+    if (purp) activePurpose = purp;
+
+    const veh = msg.content.match(/(?:عجلة|سيارة|رقم العجلة|نوع العجلة)\s*([^\n.،]+)/i);
+    if (veh) activeVehicle = veh[0].trim();
+  }
+
+  // 3. Integrate current message updates
+  const curDest = extractDestinationProvince(currentRequest);
+  if (curDest) activeDestination = curDest;
+
+  const curDur = extractDurationExpression(currentRequest);
+  if (curDur) {
+    durationDays = curDur.days;
+    durationPhrase = curDur.phrase;
+  }
+
+  const curPurp = extractPurposeExpression(currentRequest);
+  if (curPurp) activePurpose = curPurp;
+
+  const curVeh = currentRequest.match(/(?:عجلة|سيارة|رقم العجلة|نوع العجلة)\s*([^\n.،]+)/i);
+  if (curVeh) activeVehicle = curVeh[0].trim();
+
+  // 4. Check if current message is an entity slot continuation or conversational step
+  const isShortContinuation =
+    currentRequest.trim().length <= 160 &&
+    (Boolean(curDest) ||
+      Boolean(curDur) ||
+      Boolean(curPurp) ||
+      /(مع|للمنتسب|السيد|الشيخ|الدكتور|السائق|القارئ|المصور|خليه|خلي|أضف|ضيف|بدل|غير|عدل|احذف|ارفع|كمل|استمر|نفسه|السابق|إلى|الى)/.test(
+        currentRequest,
+      ));
+
+  const isContinuation = Boolean(detectedTopic) && isShortContinuation;
+
+  // 5. Synthesize cumulative administrative request text when continuation is detected
+  let accumulated = currentRequest.trim();
+  if (isContinuation && detectedTopic) {
+    const parts: string[] = [];
+    if (detectedType === 'إيفاد' || detectedTopic === 'الإيفادات') {
+      parts.push('إعداد كتاب إيفاد رسمي');
+      if (activeDestination) parts.push(`إلى محافظة ${activeDestination}`);
+      if (durationPhrase) parts.push(`لمدة ${durationPhrase}`);
+      if (activePurpose) parts.push(`لغرض ${activePurpose}`);
+      if (activeVehicle) parts.push(`بواسطة ${activeVehicle}`);
+      // Append raw user additions that might be names or instructions
+      parts.push(`تفاصيل الإضافة الحالية: ${currentRequest.trim()}`);
+      accumulated = parts.join(' - ');
+    } else if (detectedType === 'مباشرة') {
+      parts.push('إعداد كتاب مباشرة عمل رسمي');
+      parts.push(currentRequest.trim());
+      accumulated = parts.join(' - ');
+    } else if (detectedType === 'انفكاك') {
+      parts.push('إعداد كتاب انفكاك رسمي');
+      parts.push(currentRequest.trim());
+      accumulated = parts.join(' - ');
+    }
+  }
+
+  const slotSummaryItems = [
+    detectedTopic ? `الموضوع: ${detectedTopic}` : '',
+    activeDestination ? `الوجهة: محافظة ${activeDestination}` : '',
+    durationPhrase ? `المدة: ${durationPhrase}` : '',
+    activePurpose ? `الغرض: ${activePurpose}` : '',
+    activeVehicle ? `العجلة: ${activeVehicle}` : '',
+  ].filter(Boolean);
+
+  return {
+    activeTopic: detectedTopic || detectRequestCategory(currentRequest),
+    activeType: detectedType !== 'عام' ? detectedType : detectRequestType(currentRequest),
+    destination: activeDestination,
+    staffPhrases,
+    durationDays,
+    durationPhrase,
+    purpose: activePurpose,
+    vehiclePhrase: activeVehicle,
+    isTopicSwitch: false,
+    isContinuation,
+    accumulatedRequest: accumulated,
+    previousLetter: previousLetter.trim(),
+    summaryOfSlots: slotSummaryItems.join(' | '),
+  };
+}
+
+export function classifyInternalTask(
+  userRequest: string,
+  history: ConversationHistoryMessage[] = [],
+  hasPreviousLetter = false,
+  threadAnalysis?: ConversationThreadAnalysis,
+): TaskClassification {
+  const raw = userRequest.trim();
+  const q = normalizeArabic(raw);
+  const thread = threadAnalysis ?? analyzeConversationThread(raw, history, hasPreviousLetter ? '...' : '');
+
+  // 1. Explicit Spell/Grammar Fix requests («تصحيح» / «تصحيح فقط»)
+  const isExplicitFix =
+    /^(تصحيح فقط|صحح فقط|تدقيق املائي فقط|تصحيح املائي فقط|تصحيح|صحح|صححلي|دققلي|دقق املائي|دقق|صلح الاخطاء|تصحيح الاخطاء)\b/.test(
+      q,
+    ) ||
+    /^(يرجى|نرجو|لطفا|بلا زحمة)?\s*(تصحيح فقط|صحح فقط|تدقيق املائي فقط|تصحيح)/.test(q) ||
+    q.endsWith('تصحيح فقط') ||
+    q.endsWith('صحح فقط');
+
+  const hasCreationCommand =
+    /(اعداد كتاب|اكتب كتاب|صياغه كتاب|انشئ كتاب|كتاب ايفاد|كتاب مباشره|كتاب صرف|سوي كتاب|سويلي كتاب|سو كتاب|عمل صادر)/.test(
+      q,
+    );
+
+  if (isExplicitFix && !hasCreationCommand) {
+    return {
+      internalTask: 'fix',
+      mappedIntent: 'fix',
+      confidence: 1.0,
+      detectedCategory: 'تدقيق وتصحيح لغوي',
+      detectedType: 'تصحيح إملائي ونحوي',
+      isConversationalContinuation: false,
+      isGeneralQuestion: false,
+      reasoningSummary: 'طلب صريح لتصحيح الأخطاء الإملائية والنحوية فقط دون تعديل الصياغة أو تحويل النص لكتاب.',
+    };
+  }
+
+  // 2. Explicit Style Refinement requests («صياغة» / «حسن الصياغة»)
+  const isExplicitRefine =
+    /(حسن\s*(ال)?صياغ|تحسين\s*(ال)?صياغ|اعد\s*(ال)?صياغ|اعاده\s*(ال)?صياغ|صياغ[ةه]\s*افضل|اجعل\s*الاسلوب|صغها|صغ\s*النص|حسن\s*(ال)?اسلوب|حسن\s*هذا\s*الكتاب|حسن\s*النص|رتب\s*الكلام\s*وخليه\s*رسمي|رتب\s*الاسلوب|خليه\s*رسمي|صغها\s*رسمي)/.test(
+      q,
+    ) ||
+    /^(صياغ[ةه]|حسن\s*(ال)?صياغ[ةه]|تحسين\s*(ال)?صياغ[ةه]|صياغه\s*فقط|صياغة\s*فقط)\b/.test(q) ||
+    q.startsWith('صياغه:') ||
+    q.startsWith('صياغة:') ||
+    q.startsWith('حسن الصياغه:') ||
+    q.startsWith('حسن الصياغة:');
+
+  if (isExplicitRefine) {
+    return {
+      internalTask: 'refine',
+      mappedIntent: 'refine',
+      confidence: 0.98,
+      detectedCategory: thread.activeTopic || detectRequestCategory(raw) || 'تحسين صياغة',
+      detectedType: thread.activeType || detectRequestType(raw),
+      isConversationalContinuation: false,
+      isGeneralQuestion: false,
+      reasoningSummary: 'طلب تحسين وترقية الصياغة الإدارية مع الحفاظ الصارم على كامل المعلومات والأسماء والأرقام.',
+    };
+  }
+
+  // 3. Cliche / Administrative Rule Search («البحث عن كليشة أو قاعدة إدارية»)
+  const isClicheSearch =
+    /(شنو كليشه|انطيني كليشه|اعطني كليشه|ما هي كليشه|كليشه المباشره|كليشه الانفكاك|كليشه الايفاد|نموذج كتاب شكر|نموذج كليشه|صيغه المباشره الرسميه|صيغه الانفكاك الرسميه|كليشه التاييد|كليشه امر اداري|ابحث عن نموذج)/.test(
+      q,
+    );
+  if (isClicheSearch) {
+    return {
+      internalTask: 'cliche_search',
+      mappedIntent: 'question',
+      confidence: 0.95,
+      detectedCategory: detectRequestCategory(raw) || 'قواعد وكليشات',
+      detectedType: detectRequestType(raw),
+      isConversationalContinuation: false,
+      isGeneralQuestion: true,
+      reasoningSummary: 'استفسار أو بحث عن الكليشة الرسمية المعتمدة وقواعدها.',
+    };
+  }
+
+  // 4. Incoming Document Analysis / Response Drafting («تحليل نص أو كتاب وارد»)
+  const isIncomingAnalysis =
+    /(حلل هذا الكتاب|اكتب جواب على هذا الكتاب|سوي جواب على هذا الكتاب|رد على كتاب|ما رايك بهذا الكتاب الوارد|لخص مضمون هذا الكتاب|هامش اداري على هذا الطلب|حلل الوارد)/.test(
+      q,
+    );
+  if (isIncomingAnalysis) {
+    return {
+      internalTask: 'incoming_analysis',
+      mappedIntent: 'write',
+      confidence: 0.92,
+      detectedCategory: 'كتب ومخاطبات أخرى',
+      detectedType: 'إجابة على كتاب وارد',
+      isConversationalContinuation: false,
+      isGeneralQuestion: false,
+      reasoningSummary: 'تحليل كتاب وارد أو إعداد جواب رسمي / هامش إداري عليه.',
+    };
+  }
+
+  // 5. Administrative Q&A («الإجابة عن سؤال إداري»)
+  const isAdministrativeQA =
+    /(ما هي شروط الايفاد|كيف يتم احتساب|ما هو الهامش الاداري|ما الفرق بين المباشره والانفكاك|ما الفرق بين التنسيب والنقل|ما هي ضوابط صرف|ما الاجراء المتبع|هل يجوز الجمع|كيف يكتب كتاب|شروط منح الاجازه|ضوابط الترفيع|تعليمات المباشره)/.test(
+      q,
+    );
+  if (isAdministrativeQA) {
+    return {
+      internalTask: 'administrative_qa',
+      mappedIntent: 'question',
+      confidence: 0.94,
+      detectedCategory: 'استفسارات إدارية',
+      detectedType: 'سؤال إداري',
+      isConversationalContinuation: false,
+      isGeneralQuestion: true,
+      reasoningSummary: 'سؤال إداري تخصصي يستوجب إجابة موضوعية مباشرة دون تحويل إلى كتاب رسمي.',
+    };
+  }
+
+  // 6. Follow-up / Targeted Edit of an existing generated letter («إعداد أو استكمال كتاب سابق»)
+  if (hasPreviousLetter) {
+    const hasFollowupKeywords =
+      /(نفس الكتاب السابق|الكتاب السابق|نفسه بس|غير الاسم|غير التاريخ|عدل التاريخ|بدل التاريخ|غير المحافظه|بدل المحافظه|اضف السائق|ضيف السائق|احذف العباره|خليه يومين|سوي يومين|ارفع الاسم|غير الغرض)/.test(
+        q,
+      ) ||
+      (/^(عدل|غير|بدل|اضف|ضيف|احذف|خليه|خليها|خلي|اجعله|استبدل|زيد|نقص|ارفع|الغي|شيل)\b/.test(q) &&
+        raw.length <= 220);
+
+    if (hasFollowupKeywords) {
+      return {
+        internalTask: 'followup',
+        mappedIntent: 'followup',
+        confidence: 0.97,
+        detectedCategory: thread.activeTopic || 'تعديل كتاب سابق',
+        detectedType: thread.activeType || 'تعديل',
+        isConversationalContinuation: true,
+        isGeneralQuestion: false,
+        reasoningSummary: 'تعديل جزئي محدد على كتاب سابق مع إعادة إخراج المتن كاملاً بعد التعديل.',
+      };
+    }
+  }
+
+  // 7. Context Continuation across multiple messages («تنفيذ طلب مرتبط بسياق سابق»)
+  if (thread.isContinuation) {
+    return {
+      internalTask: 'context_continuation',
+      mappedIntent: 'write',
+      confidence: 0.93,
+      detectedCategory: thread.activeTopic || 'الإيفادات',
+      detectedType: thread.activeType || 'إيفاد',
+      isConversationalContinuation: true,
+      isGeneralQuestion: false,
+      reasoningSummary: 'استكمال بيانات كتاب رسمي عبر حوار مستمر وتجميع الحقول المتتابعة.',
+    };
+  }
+
+  // 8. General Chat / General Questions («محادثة أو استفسار عام»)
+  const strongLetterKeywords =
+    /(ايفاد|مباشره|مباشر|باشر|انفكاك|انفك|صرف|مكافاه|مكافا|مخصصات|اجازه|تاييد|شراء|تجهيز|صيانه|موقف يومي|موقف|مواقف|امر اداري|عمل صادر|كتاب شكر|شكر وتقدير|اعداد كتاب|اكتب كتاب|اكتب لي كتاب|صيغه كتاب|نموذج كتاب|مخاطبه رسميه|انشاء كتاب|سو كتاب|سوي كتاب|سويلي كتاب|اريد كتاب|تمديد ايفاد|تمديد اجازه|نرفق لكم|يرجي التفضل|اشاره الي كتاب)/.test(
+      q,
+    );
+
+  if (!strongLetterKeywords) {
+    if (
+      /^(مرحبا|اهلا|السلام عليكم|وعليكم السلام|صباح الخير|مساء الخير|من انت|ما وظيفتك|من صنعك|شكرا|تسلم|جزاك الله|الله يعطيك العافيه|يعطيك العافيه)/.test(
+        q,
+      ) ||
+      /^(كيف|لماذا|هل يمكنك|هل تستطيع|اشرح|ما هو|ما هي|ما معني|ما الفرق|كم عدد|متي|اين|اخبرني|عرفني)\b/.test(
+        q,
+      ) ||
+      raw.endsWith('؟') ||
+      raw.endsWith('?')
+    ) {
+      return {
+        internalTask: 'general_chat',
+        mappedIntent: 'question',
+        confidence: 0.96,
+        detectedCategory: 'محادثة عامة',
+        detectedType: 'استفسار عام',
+        isConversationalContinuation: false,
+        isGeneralQuestion: true,
+        reasoningSummary: 'محادثة أو سؤال عام يستوجب رداً حوارياً طبيعياً دون تحويل إلى كتاب رسمي.',
+      };
+    }
+  }
+
+  // 9. Formal Letter Creation («إعداد كتاب رسمي»)
+  if (
+    hasCreationCommand ||
+    /^(ايفاد|مباشره|باشر|انفكاك|انفك|مواقف|المواقف|موقف|الموقف|صرف|مكافاه|شراء|تجهيز|تمديد|تاييد|عمل صادر)\b/.test(
+      q,
+    )
+  ) {
+    return {
+      internalTask: 'write',
+      mappedIntent: 'write',
+      confidence: 0.95,
+      detectedCategory: thread.activeTopic || detectRequestCategory(raw) || 'الإيفادات',
+      detectedType: thread.activeType || detectRequestType(raw) || 'إيفاد',
+      isConversationalContinuation: false,
+      isGeneralQuestion: false,
+      reasoningSummary: 'طلب إعداد كتاب رسمي مكتمل وفق الكليشات المعتمدة وقاعدة المنتسبين.',
+    };
+  }
+
+  // Check if it's already-written text (default to fix)
+  const looksLikeAlreadyWrittenText =
+    raw.length >= 25 &&
+    !hasCreationCommand &&
+    /(يرجي التفضل|نرجو التفضل|اشاره الي|نود اعلامكم|نرفق لكم|تحيه طيبه|السلام عليكم ورحمه|تفضلوا|مع التقدير|المومأ اليه|للتفضل بالعلم|للتفضل بالاطلاع)/.test(
+      q,
+    );
+
+  if (looksLikeAlreadyWrittenText) {
+    return {
+      internalTask: 'fix',
+      mappedIntent: 'fix',
+      confidence: 0.9,
+      detectedCategory: 'تدقيق وتصحيح لغوي',
+      detectedType: 'نص إداري جاهز للتصحيح',
+      isConversationalContinuation: false,
+      isGeneralQuestion: false,
+      reasoningSummary: 'نص إداري مكتوب مسبقاً بحاجة إلى تصحيح لغوي فقط دون إعادة صياغة.',
+    };
+  }
+
+  if (strongLetterKeywords) {
+    return {
+      internalTask: 'write',
+      mappedIntent: 'write',
+      confidence: 0.88,
+      detectedCategory: thread.activeTopic || detectRequestCategory(raw) || 'كتب ومخاطبات أخرى',
+      detectedType: thread.activeType || detectRequestType(raw),
+      isConversationalContinuation: false,
+      isGeneralQuestion: false,
+      reasoningSummary: 'طلب يتضمن مفاتيح إدارية لكتاب رسمي.',
+    };
+  }
+
+  // Default: fix
+  return {
+    internalTask: 'fix',
+    mappedIntent: 'fix',
+    confidence: 0.8,
+    detectedCategory: 'تدقيق وتصحيح لغوي',
+    detectedType: 'نص عام',
+    isConversationalContinuation: false,
+    isGeneralQuestion: false,
+    reasoningSummary: 'الوضع الافتراضي للنصوص العادية: تصحيح إملائي ونحوي مع الحفاظ على المعنى.',
+  };
+}
 
 export function classifyIntent(
   userRequest: string,
   hasPreviousLetter: boolean,
+  history: ConversationHistoryMessage[] = [],
 ): TaskIntent {
-  const raw = userRequest.trim();
-  const q = normalizeArabic(raw);
-
-  // 1. Explicit Spell/Grammar Fix requests
-  if (
-    /^(تصحيح|صحح|صححلي|تدقيق املائي|التصحيح الاملائي|دقق)\b/.test(q) &&
-    !/(اعداد كتاب|اكتب كتاب|صياغه كتاب|انشئ كتاب|كتاب ايفاد|كتاب مباشره|كتاب صرف)/.test(q)
-  ) {
-    return 'fix';
-  }
-
-  // 2. Explicit Style Refinement requests
-  if (
-    /(حسن صياغ|تحسين الصياغ|اعد صياغ|اعاده صياغ|صياغه افضل|اجعل الاسلوب|صغها بصوره رسميه|حسن اسلوب|حسن هذا الكتاب|حسن النص)/.test(q)
-  ) {
-    return 'refine';
-  }
-
-  // 3. Follow-up / Edit of previous letter (only if there IS a previous letter!)
-  if (hasPreviousLetter) {
-    const isShort = raw.length <= 160;
-    const hasEditVerb =
-      /(خليه|خليها|خلها|اجعله|اجعلها|اضف|ضيف|بدل|غير|عدل|احذف|شيل|ازل|انقص|نقص|زيد|ارفع|ضع|استبدل|اعد الكتاب|اعادة الكتاب|حوله الي|حولها الي|اكتبه بصيغه|اكتبها بصيغه|ارسلها مع|المدة تصبح|المدة صارت|خلي)/.test(q);
-    const hasFollowupNoun =
-      /(يومين|ثلاثه ايام|ثلاث ايام|اربعه ايام|خمسه ايام|يوم واحد|اسبوع|السائق|القاري|المصور|العجله|السياره|الاسم|الرقم|التاريخ|المحافظه|المبلغ|الغرض|السبب|العدد|بدل|باجر|بعد باجر|اليوم|غدا|الاحد|الاثنين|الثلاثاء|الاربعاء|الخميس|الجمعه|السبت|الكتاب السابق|النسخه السابقه)/.test(q);
-
-    // Explicitly modifying the previous letter
-    if (isShort && hasEditVerb && hasFollowupNoun) {
-      return 'followup';
-    }
-    if (
-      /^(عدل|غير|بدل|اضف|ضيف|احذف|خليه|خليها|خلي|اجعله|استبدل|زيد|نقص|ارفع|الغي|شيل)\b/.test(q) &&
-      raw.length <= 220
-    ) {
-      return 'followup';
-    }
-  }
-
-  // 4. Greetings / General questions (NOT formal letters)
-  const strongLetterKeywords =
-    /(ايفاد|مباشره|مباشر|باشر|انفكاك|انفك|صرف|مكافاه|مكافا|مخصصات|اجازه|تاييد|شراء|تجهيز|صيانه|موقف يومي|موقف|مواقف|امر اداري|عمل صادر|كتاب شكر|شكر وتقدير|اعداد كتاب|اكتب كتاب|اكتب لي كتاب|صيغه كتاب|نموذج كتاب|مخاطبه رسميه|انشاء كتاب|سو كتاب|سوي كتاب|تمديد ايفاد|تمديد اجازه|نرفق لكم|يرجي التفضل|اشاره الي كتاب)/.test(q);
-
-  if (!strongLetterKeywords) {
-    if (
-      /^(مرحبا|اهلا|السلام عليكم|وعليكم السلام|صباح الخير|مساء الخير|من انت|ما وظيفتك|من صنعك|شكرا|تسلم|جزاك الله|الله يعطيك العافيه|يعطيك العافيه)/.test(q) ||
-      /^(كيف|لماذا|هل يمكنك|هل تستطيع|اشرح|ما هو|ما هي|ما معني|ما الفرق|كم عدد|متي|اين|اخبرني|عرفني)\b/.test(q) ||
-      raw.endsWith('؟') ||
-      raw.endsWith('?')
-    ) {
-      return 'question';
-    }
-  }
-
-  // 5. Formal Letter Creation / Administrative Transaction
-  if (
-    /(اعداد كتاب|اكتب كتاب|اكتب لي كتاب|انشئ كتاب|سوي كتاب|سو كتاب|صياغه كتاب|كتاب رسمي|مخاطبه رسميه)/.test(q)
-  ) {
-    return 'write';
-  }
-
-  // Check if it's an already-written paragraph/letter sent directly WITHOUT a "write/create" command (plain spell correction mode!)
-  const hasExplicitCreationCommand =
-    /(اعداد|انشاء|اكتب|سوي|سو |اعمل|اصدر|جهز|حضر|اريد كتاب|اطلب كتاب|نحتاج كتاب|صيغه كتاب|نموذج كتاب)/.test(q);
-  const hasStructuredDispatchShorthand =
-    /^(ايفاد|مباشره|باشر|انفكاك|مواقف|المواقف|موقف|الموقف|صرف|مكافاه|شراء|تجهيز|تمديد|تاييد)\b/.test(q);
-  const looksLikeAlreadyWrittenText =
-    raw.length >= 30 &&
-    !hasExplicitCreationCommand &&
-    !hasStructuredDispatchShorthand &&
-    /(يرجي التفضل|نرجو التفضل|اشاره الي|نود اعلامكم|نرفق لكم|تحيه طيبه|السلام عليكم ورحمه|تفضلوا|مع التقدير|المومأ اليه|للتفضل بالعلم|للتفضل بالاطلاع)/.test(q);
-
-  // If the user literally pasted an existing paragraph/letter with typos (e.g. "يرجي التفضل بلموافقه علي ارسال الوفد..."), default to FIX!
-  if (looksLikeAlreadyWrittenText) {
-    return 'fix';
-  }
-
-  // Administrative request triggers (short/structured commands like "إيفاد مرتضى عبد الأمير...", "باشر المنتسب...", "موقف يومي...", "صرف مكافأة...")
-  if (strongLetterKeywords) {
-    return 'write';
-  }
-
-  // Default behavior: Spell, grammar & punctuation correction ONLY (preserve exact meaning, NO rewriting!)
-  return 'fix';
+  const result = classifyInternalTask(userRequest, history, hasPreviousLetter);
+  return result.mappedIntent;
 }
 
 // ---------------------------------------------------------------------------
@@ -248,7 +708,7 @@ export function parseStaffDirectory(rawNames: string): StaffEntry[] {
   const entries: StaffEntry[] = [];
   lines.forEach((raw, idx) => {
     const line = raw.trim();
-    if (!line) return;
+    if (!line || line.startsWith('#')) return;
     const pipeParts = line.split('|').map((p) => p.trim());
     const parts =
       pipeParts.length >= 2
@@ -258,8 +718,7 @@ export function parseStaffDirectory(rawNames: string): StaffEntry[] {
     const employeeId = (parts[1] ?? '').trim();
     const status =
       parts.slice(2).join(' | ').trim() || (employeeId ? 'مؤكد' : 'غير محدد');
-    const needsReview =
-      status.includes('تحقق_الرقم_مكرر') || status.includes('مكرر');
+    const needsReview = status !== 'مؤكد';
     entries.push({
       lineIndex: idx,
       name,
@@ -565,32 +1024,58 @@ function scoreTokenMatch(queryTokens: string[], staffTokens: string[]): number {
         return 75 + queryTokens.length * 5;
       }
     }
-    // Subsequence match (2+ tokens in order, first token matches index 0 or compound name)
-    if (
-      queryTokens.length >= 2 &&
-      queryTokens[0] === staffTokens[0] &&
-      queryTokens[1] === staffTokens[1]
-    ) {
-      let idx = 0;
+    // Subsequence match (2+ tokens in order, first token matches index 0 or starts with name)
+    const matchesFirst =
+      queryTokens[0] === staffTokens[0] ||
+      (queryTokens[0].length >= 4 &&
+        (queryTokens[0].startsWith('ل') ||
+          queryTokens[0].startsWith('ب') ||
+          queryTokens[0].startsWith('و') ||
+          queryTokens[0].startsWith('ف')) &&
+        queryTokens[0].slice(1) === staffTokens[0]);
+
+    if (queryTokens.length >= 2 && matchesFirst) {
+      let idx = 1;
       let allFound = true;
-      for (const qt of queryTokens) {
-        const pos = staffTokens.indexOf(qt, idx);
+      for (let q = 1; q < queryTokens.length; q++) {
+        const pos = staffTokens.indexOf(queryTokens[q], idx);
         if (pos === -1) {
           allFound = false;
           break;
         }
         idx = pos + 1;
       }
-      if (allFound) return 60 + queryTokens.length * 4;
+      if (allFound) {
+        return 82 + queryTokens.length * 5;
+      }
     }
   }
 
-  // Unique 2-token compound (like "خير الدين") or 3+ tokens inside staff name
-  if (queryTokens.length === 2 && sNorm.includes(qNorm)) {
+  // Single-token query (e.g. "مرتضى" or "خير" or "قحطان")
+  if (queryTokens.length === 1) {
+    const rawQ = queryTokens[0];
+    const cleanQ =
+      rawQ.length >= 4 && (rawQ.startsWith('ل') || rawQ.startsWith('ب') || rawQ.startsWith('و') || rawQ.startsWith('ف'))
+        ? rawQ.slice(1)
+        : rawQ;
+
+    if (cleanQ === staffTokens[0]) {
+      // Bonus if it's the canonical staff member for that first name
+      const isCanonical =
+        (cleanQ === 'مرتضى' && sNorm.includes('جمال الدين')) ||
+        (cleanQ === 'خير' && sNorm.includes('علي الهادي')) ||
+        (cleanQ === 'محمد' && sNorm.includes('عارف')) ||
+        (cleanQ === 'علي' && sNorm.includes('طالب موسى'));
+      return isCanonical ? 75 : 50;
+    }
+  }
+
+  // Unique 2-token compound (like "خير الدين" or "جمال الدين") or 3+ tokens inside staff name
+  if (queryTokens.length >= 2 && sNorm.includes(qNorm)) {
     // Must not be just "عبد الله" or "محمد علي" matching everyone
     const bothGeneric = queryTokens.every((t) => GENERIC_SKIP_TOKENS.has(t));
     if (!bothGeneric) {
-      return 50 + queryTokens.length * 3;
+      return 60 + queryTokens.length * 3;
     }
   }
 
@@ -623,8 +1108,8 @@ export function resolveStaffMentions(
   const usedIndices = new Set<number>();
   const matches: StaffMatch[] = [];
 
-  // Scan longest windows first (6 -> 5 -> 4 -> 3 -> 2 tokens)
-  for (let winLen = 6; winLen >= 2; winLen--) {
+  // Scan longest windows first (6 -> 5 -> 4 -> 3 -> 2 -> 1 tokens)
+  for (let winLen = 6; winLen >= 1; winLen--) {
     for (let i = 0; i <= spans.length - winLen; i++) {
       let overlaps = false;
       for (let k = i; k < i + winLen; k++) {
@@ -653,6 +1138,14 @@ export function resolveStaffMentions(
 
       // Skip windows that are all numbers
       if (windowTokens.every((t) => /^\d+$/.test(t))) continue;
+
+      // For 1-token window, require it to NOT be a generic preposition/stopword, and length >= 3
+      if (winLen === 1) {
+        if (GENERIC_SKIP_TOKENS.has(windowTokens[0]) && windowTokens[0] !== 'مرتضى') {
+          continue;
+        }
+        if (windowTokens[0].length < 3) continue;
+      }
 
       // Score against all staff entries
       const scored: Array<{ entry: StaffEntry; score: number }> = [];
@@ -683,13 +1176,21 @@ export function resolveStaffMentions(
         }
       }
 
+      // If candidates include canonical department member for "مرتضى" (486), resolve to them
+      if (uniqueCandidates.length > 1 && (windowTokens[0] === 'مرتضى' || windowTokens[0] === 'ومرتضى')) {
+        const canonical = uniqueCandidates.find((c) => c.employeeId === '486');
+        if (canonical) {
+          uniqueCandidates.splice(0, uniqueCandidates.length, canonical);
+        }
+      }
+
       // Require >=2 non-trivial tokens OR an exact compound match (e.g. "خير الدين")
       const nonTrivialCount = windowTokens.filter((t) => !GENERIC_SKIP_TOKENS.has(t)).length;
       if (winLen === 2 && nonTrivialCount === 0 && uniqueCandidates.length > 2) {
         continue;
       }
 
-      // For a 2-token match that matches more than 5 people, skip unless exact full name
+      // For a match that matches more than 5 people without canonical resolution, skip
       if (uniqueCandidates.length > 5) continue;
 
       // Mark indices as used so shorter sub-windows don't double-match
@@ -704,13 +1205,13 @@ export function resolveStaffMentions(
         const entry = uniqueCandidates[0];
         const effTitle = getEffectiveTitle(explicitTitle, entry.name);
         const displayName = formatNameForDisplay(entry.name);
-        if (entry.needsReview) {
+        if (entry.status !== 'مؤكد' || entry.needsReview) {
           matches.push({
             queryPhrase: rawPhrase,
             explicitTitle,
             preferredTitle: effTitle.title,
             hasRoleTitle: effTitle.hasRoleTitle,
-            status: 'duplicate_id',
+            status: 'ambiguous',
             matched: entry,
             candidates: uniqueCandidates,
           });
@@ -727,15 +1228,13 @@ export function resolveStaffMentions(
           });
         }
       } else {
-        // Check if ALL candidates share the exact same confirmed ID (rare) or are truly ambiguous/duplicate
-        const anyDuplicate = uniqueCandidates.some((c) => c.needsReview);
         const effTitle = getEffectiveTitle(explicitTitle, uniqueCandidates[0].name);
         matches.push({
           queryPhrase: rawPhrase,
           explicitTitle,
           preferredTitle: effTitle.title,
           hasRoleTitle: effTitle.hasRoleTitle,
-          status: anyDuplicate ? 'duplicate_id' : 'ambiguous',
+          status: 'ambiguous',
           candidates: uniqueCandidates,
         });
       }
@@ -778,19 +1277,34 @@ export function resolveStaffMentions(
       );
     }
     for (const m of ambiguousMatches) {
-      const list = m.candidates
-        .map((c) => `${formatNameForDisplay(c.name)} / الرقم الوظيفي (${c.employeeId})`)
-        .join(' | ');
-      lines.push(
-        `- تنبيه تطابق متعدد للنص "${m.queryPhrase}": يوجد أكثر من موظف مطابق. لا تخمّن الرقم الوظيفي؛ اذكر للمستخدم الأسماء المطابقة واطلب التحديد: ${list}`,
+      const hasUnconfirmed = m.candidates.some(
+        (c) => c.status !== 'مؤكد' || c.needsReview,
       );
+      if (hasUnconfirmed) {
+        const list = m.candidates
+          .map(
+            (c) =>
+              `${formatNameForDisplay(c.name)} (الحالة: ${c.status} — قيد المراجعة: ${c.employeeId})`,
+          )
+          .join(' | ');
+        lines.push(
+          `- تنبيه مهم للنص "${m.queryPhrase}": السجل حالته غير مؤكدة ويحتاج تأكيداً يدوياً. يُمنع إدراج الرقم الوظيفي تلقائياً أو التخمين! اكتب الاسم دون رقم واطلب من المستخدم التأكيد. السجلات: ${list}`,
+        );
+      } else {
+        const list = m.candidates
+          .map((c) => `${formatNameForDisplay(c.name)} / الرقم الوظيفي (${c.employeeId})`)
+          .join(' | ');
+        lines.push(
+          `- تنبيه تطابق متعدد للنص "${m.queryPhrase}": يوجد أكثر من موظف مطابق. لا تخمّن الرقم الوظيفي؛ اذكر للمستخدم الأسماء المطابقة واطلب التحديد: ${list}`,
+        );
+      }
     }
   } else {
     // Also provide quick check for any short 1-word known names explicitly mentioned in user rules
     const normText = normalizeArabic(text);
     if (normText.includes('خير الدين')) {
       const khair = entries.find((e) => normalizeArabic(e.name).includes('خير الدين'));
-      if (khair && !khair.needsReview) {
+      if (khair && khair.status === 'مؤكد' && !khair.needsReview) {
         const formatted = `الشيخ الدكتور (${formatNameForDisplay(khair.name)} / الرقم الوظيفي (${khair.employeeId}))`;
         confirmedMatches.push({
           queryPhrase: 'خير الدين',
@@ -1152,7 +1666,9 @@ export function detectPositionReportScope(
   userRequest: string,
 ): PositionReportScope | null {
   const n = normalizeArabic(userRequest);
-  const mentionsPosition = /\b(موقف|الموقف|مواقف|المواقف|موقفي|موقفين)\b/.test(n);
+  const mentionsPosition =
+    /(?:^|[^\u0621-\u064A])(موقف|الموقف|مواقف|المواقف|موقفي|موقفين)(?:[^\u0621-\u064A]|$)/.test(n) ||
+    /(موقف|مواقف)/.test(n);
   if (!mentionsPosition) return null;
 
   const mentionsManagers = /(المسؤولين|المسؤولون|الساده المسؤولين|الساده المسئولين|المسئولين)/.test(n);
@@ -1284,9 +1800,12 @@ export function verifyAssistantOutput(params: {
     return { passed: false, issues, warnings };
   }
 
-  // 1. General Question: minimal checks
+  // 1. General Question / Administrative QA: must NOT turn into an administrative letter
   if (intent === 'question') {
-    return { passed: true, issues, warnings };
+    if (/(?:إلى|الى)\s*[:/]|الموضوع\s*[:/]|(?:العدد|الرقم)\s*[:/]|يرجى التفضل بالموافقة والإيعاز|إشارة إلى كتابكم ذي العدد/.test(body)) {
+      issues.push('تم تحويل استفسار عام إلى كتاب رسمي دون مبرر. يجب الإجابة مباشرة بشكل حواري وموضوعي.');
+    }
+    return { passed: issues.length === 0, issues, warnings };
   }
 
   // 2. Spell-Check Mode ('fix'): must NOT turn plain text into a drafted formal letter!
@@ -1349,12 +1868,12 @@ export function verifyAssistantOutput(params: {
       }
     }
 
-    // Check duplicate-ID records were NOT guessed/inserted
-    for (const m of staffReport.duplicateMatches) {
+    // Check duplicate-ID / non-confirmed records were NOT guessed/inserted
+    for (const m of [...staffReport.duplicateMatches, ...staffReport.ambiguousMatches]) {
       for (const c of m.candidates) {
-        if (c.employeeId && body.includes(`(${c.employeeId})`)) {
+        if ((c.status !== 'مؤكد' || c.needsReview) && c.employeeId && body.includes(`(${c.employeeId})`)) {
           issues.push(
-            `تم إدراج رقم وظيفي مكرر قيد المراجعة (${c.employeeId}) للموظف ${formatNameForDisplay(c.name)}. يُمنع استخدامه؛ يجب طلب توضيح الرقم الصحيح.`,
+            `تم إدراج رقم وظيفي غير مؤكد قيد المراجعة (${c.employeeId}) للموظف ${formatNameForDisplay(c.name)}. يُمنع استخدامه؛ يجب طلب توضيح الرقم الصحيح.`,
           );
         }
       }
@@ -1557,4 +2076,182 @@ export function buildConciseSummary(
 
   const firstSentence = body.split(/[\n.،]/)[0] || '';
   return firstSentence.slice(0, 140).trim();
+}
+
+// ---------------------------------------------------------------------------
+// Unified Task Instructions for All 9 Internal Categories
+// ---------------------------------------------------------------------------
+
+export function buildUnifiedTaskInstructions(
+  classification: TaskClassification,
+  params: {
+    previousLetter?: string;
+    thread?: ConversationThreadAnalysis;
+    positionScope?: PositionReportScope | null;
+  } = {},
+): string {
+  const { internalTask } = classification;
+  const { previousLetter = '', thread, positionScope = null } = params;
+
+  if (internalTask === 'fix') {
+    return `
+المهمة المحددة لهذا الطلب: تدقيق وتصحيح إملائي ونحوي وترقيمي فقط.
+قواعد إلزامية صارمة:
+1. صحّح حصراً الأخطاء الإملائية (الهمزات بأنواعها، التاء المربوطة والهاء، الألف المقصورة والياء، باء الجر المتصلة بأل التعريف، والخلط الصوتي بين الضاد والظاء، والكلمات الملتحمة خطأً) والأخطاء النحوية والترقيم (الفواصل، النقاط، علامات الاستفهام).
+2. استخدم الحركات الضرورية فقط لمنع اللبس (تنوين الفتح في: بناءً، نظراً، إشارةً، إلحاقاً، أيضاً، جداً، يوماً، مبلغاً) ودون تشكيل كامل الكلمات.
+3. يُمنع منعاً باتاً ونهائياً إعادة صياغة الجمل السليمة أو تغيير أسلوب الكاتب أو ترتيب العبارات إذا كانت صحيحة لغوياً.
+4. يُمنع منعاً باتاً تحويل النص العادي إلى كتاب رسمي أو أمر إداري إذا لم يكن النص أصلاً كتاباً إدارياً.
+5. يُمنع منعاً باتاً حذف أي معلومة أو إضافة أي معلومة أو تفاصيل أو مبالغ أو تواريخ لم يكتبها المستخدم.
+6. أخرج النتيجة حصراً بالصيغة الآتية:
+[المختصر]:
+تصحيح إملائي ونحوي وترقيمي للنص مع الحفاظ الكامل على المعنى الأصلي.
+
+[المتن]:
+(النص كاملاً بعد التصحيح فقط، دون أي تعليق أو شرح أو قائمة أخطاء أو مقدمات)
+`.trim();
+  }
+
+  if (internalTask === 'refine') {
+    return `
+المهمة المحددة لهذا الطلب: تحسين الصياغة الإدارية وترقية الأسلوب الرسمي.
+قواعد إلزامية صارمة:
+1. حسّن الأسلوب الإداري العراقي الرصين، ورتب الأفكار بتسلسل منطقي سليم، واحذف التكرار والحشو اللفظي غير المفيد.
+2. حافظ بدقة تامة على 100% من جميع المعلومات الواردة: الأسماء الكاملة، الأرقام الوظيفية، التواريخ، المدد، المبالغ المالية، الأسباب، والجهات.
+3. اضبط علامات الترقيم (الفواصل الإدارية، النقاط) واستخدم الحركات الضرورية فقط عند الحاجة لتوضيح المعنى.
+4. التزم بالصيغة الموحدة للأسماء الوظيفية المعتمدة.
+5. أخرج النتيجة حصراً بالصيغة الآتية:
+[المختصر]:
+(خلاصة موجزة جداً من سطر واحد لموضوع النص)
+
+[المتن]:
+(متن النص كاملاً بعد تحسين الصياغة الإدارية، دون ترويسة مؤسسة أو عنوان أو إلى/م أو توقيع)
+`.trim();
+  }
+
+  if (internalTask === 'administrative_qa') {
+    return `
+المهمة المحددة لهذا الطلب: الإجابة الإدارية المتخصصة عن سؤال أو استفسار تنظيمي.
+قواعد إلزامية:
+1. أجب مباشرة بموضوعية ووضوح واحترافية استناداً إلى أصول المخاطبات الإدارية العراقية والأنظمة والتعليمات النافذة.
+2. ناقش الاستفسار واشرح الخطوات أو الشروط بدقة، وإذا طلب رأياً أو مقترحاً قدم اقتراحات عملية رصينة.
+3. لا تحوّل الاستفسار إلى كتاب رسمي أو صيغ روتينية جامدة ولا تضع ترويسة أو كليشة كتاب.
+4. ابدأ إجابتك مباشرة بالوسم:
+[إجابة عامة]:
+ثم نص الإجابة والشرح الإداري الشامل والمباشر.
+`.trim();
+  }
+
+  if (internalTask === 'cliche_search') {
+    return `
+المهمة المحددة لهذا الطلب: عرض وتوضيح الكليشة الرسمية المعتمدة وبيان حقولها وشروط استخدامها.
+قواعد إلزامية:
+1. اعرض نص الكليشة الرسمية المعتمدة بدقة كما نصت عليها ضوابط القسم (مثل كليشة المباشرة، كليشة الانفكاك، كليشة الإيفاد، كليشة الشكر، كليشة التأييد).
+2. بيّن الحقول المتغيرة التي يجب ملؤها (مثل الاسم والرقم الوظيفي، العدد والتاريخ، المحافظة، المدة) بأسلوب إرشادي واضح.
+3. لا تؤلف كليشات تخمينية غير مطابقة لأصول المخاطبات الرسمية.
+4. ابدأ بالوسم:
+[إجابة عامة]:
+ثم النموذج والشرح الإرشادي المباشر.
+`.trim();
+  }
+
+  if (internalTask === 'general_chat') {
+    return `
+المهمة المحددة لهذا الطلب: محادثة حوارية عامة أو إجابة عن استفسار عام.
+قواعد إلزامية:
+1. أجب بأسلوب ذكي وطبيعي ومباشر ولطيف، تماماً كمساعد إداري خبير وذكي.
+2. لا تحوّل الأسئلة العامة أو التحايا إلى كتب إدارية إطلاقاً.
+3. كن واضحاً وموجزاً في الأمور البسيطة، وشاملاً ومفصلاً عندما يتطلب السؤال ذلك.
+4. ابدأ إجابتك مباشرة بالوسم:
+[إجابة عامة]:
+ثم نص الرد المباشر.
+`.trim();
+  }
+
+  if (internalTask === 'incoming_analysis') {
+    return `
+المهمة المحددة لهذا الطلب: تحليل كتاب رسمي وارد واستخلاص محاوره وإعداد مقترح إجابة رسمية أو هامش إداري عليه.
+قواعد إلزامية:
+1. استخلص بدقة: جهة الإصدار، رقم وتاريخ الكتاب الوارد، الموضوع الأساسي، والقرار أو التوجيه المطلوب.
+2. إذا كان المطلوب إعداد جواب رسمي: صغ متن كتاب الجواب كاملاً وفق الأسلوب الإداري المعتمد، مشيراً إلى كتابهم الوارد: «إشارة إلى كتابكم ذي العدد (...) في (.../.../...)»، وأخرج النتيجة بصيغة:
+[المختصر]:
+(خلاصة الجواب)
+
+[المتن]:
+(متن كتاب الإجابة الرسمي كاملاً جاهزاً للنسخ)
+3. إذا كان المطلوب تحليلاً أو صياغة هامش إداري: ابدأ بـ [إجابة عامة]: واعرض التحليل أو الهامش المقترح.
+`.trim();
+  }
+
+  if (internalTask === 'followup') {
+    return `
+المهمة المحددة لهذا الطلب: تعديل كتاب سابق وإعادة كتابته كاملاً بعد تطبيق التعديل.
+قواعد إلزامية:
+1. اقرأ متن الكتاب السابق أدناه بدقة متناهية:
+${previousLetter ? previousLetter : '(لا يوجد نص سابق محفوظ)'}
+2. طبّق التعديل الذي طلبه المستخدم تحديداً (مثل تغيير التاريخ، أو تعديل الاسم، أو تغيير المدة، أو إضافة سائق/عجلة).
+3. حافظ حرفياً على جميع المعلومات الأخرى في الكتاب السابق دون أي حذف أو تشويه.
+4. إذا تغيرت مدة الإيفاد أو تاريخه، حدّث تاريخ الذهاب وتاريخ العودة وفق المرجع الزمني المحسوب أدناه.
+5. أعد كتابة **متن الكتاب كاملاً المحدّث**، جاهزاً للنسخ مباشرة، دون الاكتفاء بسطر واحد يصف التعديل.
+6. أخرج النتيجة حصراً بالصيغة الآتية:
+[المختصر]:
+(خلاصة موجزة جداً لموضوع الكتاب بعد التعديل)
+
+[المتن]:
+(متن الكتاب الكامل المحدّث كاملاً)
+`.trim();
+  }
+
+  if (internalTask === 'context_continuation') {
+    const slotInfo = thread?.summaryOfSlots ? `البيانات المتراكمة عبر الحوار:\n${thread.summaryOfSlots}\n` : '';
+    return `
+المهمة المحددة لهذا الطلب: استكمال كتاب رسمي يجري بناؤه عبر حوار متصل وتجميع الحقول من الرسائل المتتابعة.
+${slotInfo}قواعد إلزامية:
+1. ادمج جميع البيانات التي قدمها المستخدم عبر الرسائل المتتابعة (الوجهة/المحافظة، أسماء المنتسبين المعتمدة وأرقامهم الوظيفية، المدة المحسوبة، الغرض، بيانات العجلة إن وجدت).
+2. لا تطلب من المستخدم إعادة أي معلومة سبق أن ذكرها في الرسائل السابقة.
+3. التزم بالقالب المعتمد واعرض الكتاب الرسمي كاملاً ومكتملاً بالبيانات المتوفرة حتى الآن.
+4. أخرج النتيجة حصراً بالصيغة:
+[المختصر]:
+(خلاصة موجزة لموضوع الكتاب)
+
+[المتن]:
+(متن الكتاب الإداري الرسمي كاملاً)
+`.trim();
+  }
+
+  // internalTask === 'write'
+  return `
+المهمة المحددة لهذا الطلب: إعداد كتاب إداري رسمي مكتمل وفق الكليشات المعتمدة في قاعدة المعرفة.
+قواعد إلزامية لا يجوز مخالفتها:
+1. استند إلى القوالب والنماذج الرسمية المسترجعة أدناه وأكمل متن الكتاب وفق أسلوبها الرسمي وعباراتها المعتمدة — لا تؤلف سطراً مختصراً وحافظ على جميع التفاصيل التي ذكرها المستخدم.
+2. التزم حرفياً بـ «نتائج المطابقة الآلية الموثقة من دليل الموظفين المعتمد» أدناه:
+   - اكتب الاسم الكامل كما هو موثق دون اختصار.
+   - اكتب الرقم الوظيفي دائماً بهذه الصيغة الموحدة:
+     في متن الكتاب: اللقب (الاسم الكامل / الرقم الوظيفي (الرقم))
+     مثال: السيد (مرتضى عبد الأمير جواد جمال الدين / الرقم الوظيفي (486))
+     وعند التعداد أو القائمة (بدون قوسين خارجيين، القوسان حول الرقم فقط):
+     1- السيد علي طالب موسى جاسم / الرقم الوظيفي (547).
+   - إذا كانت الصفة الوظيفية (السائق، القارئ، المصور، الشيخ، الدكتور، الحاج) مذكورة، احتفظ بها ولا تضع قبلها كلمة "السيد".
+   - اسم خير الدين يُكتب حصراً: الشيخ الدكتور (خير الدين علي الهادي سليمان / الرقم الوظيفي (9342)) ما لم تُحدد صفة وظيفية أخرى.
+   - يُمنع منعاً باتاً تخمين أي رقم وظيفي غير موجود أو استخدام رقم حالته (تحقق_الرقم_مكرر).
+3. في كتب المباشرة: الكليشة الرسمية:
+   «إشارة إلى كتابكم ذي العدد (...) في (.../.../...)، باشر السيد (الاسم الكامل / الرقم الوظيفي (...)) في مقر عمله بتاريخ (.../.../...) (ق.ظ)، للتفضل بالعلم والاطلاع.»
+   لا تخترع رقم الكتاب المرجعي غير المذكور، وضع (...) مكانه.
+4. في كتب الانفكاك: الكليشة الرسمية:
+   «إشارة إلى كتابكم ذي العدد (...) في (.../.../...)، انفك السيد (الاسم الكامل / الرقم الوظيفي (...)) من قسمنا بتاريخ (.../.../...) (ب.ظ)، للتفضل بالعلم مع التقدير.»
+5. في الإيفادات:
+   - ليوم واحد: «لمدة يوم واحد، والعودة في اليوم نفسه» مع ذكر اليوم والتاريخ.
+   - لعدة أيام: «لمدة يومين والعودة بتاريخ (29/12/2026)» (المدة ثم والعودة بتاريخ (التاريخ) مباشرة دون اسم اليوم أو كلمة الموافق بعد بتاريخ).
+   - يُمنع منعاً باتاً استخدام عبارة «ابتداءً من» في كتب الإيفاد.
+   - السائق إن وُجد يُذكر آخر القائمة مع بيانات العجلة إن ذكرها المستخدم.
+6. في المواقف اليومية:
+   - عند طلب «المواقف» بصيغة عامة، يجب إخراج موقفين معاً بالترتيب: أولاً موقف السادة المسؤولين، ثم ثانياً موقف المنتسبين.
+7. لا تخترع أي معلومة لم يذكرها المستخدم: لا مبلغ مالي، لا سبب غير مذكور، لا رقم كتاب، لا نوع عجلة. ضع (…) مكان غير المذكور.
+8. التزم بالسلامة اللغوية التامة واستخدم الحركات الضرورية فقط (مثل تنوين الفتح).
+9. أخرج النتيجة حصراً بالصيغة:
+[المختصر]:
+(خلاصة موجزة جداً من سطر واحد لموضوع الكتاب)
+
+[المتن]:
+(متن الكتاب الإداري الرسمي كاملاً فقط، دون ترويسة مؤسسة، ودون عنوان أو موضوع، ودون عبارة إلى/م، ودون تحية خارجية، ودون خاتمة أو توقيع، جاهزاً للنسخ الفوري)
+`.trim();
 }

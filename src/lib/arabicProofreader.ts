@@ -11,6 +11,15 @@
  *   safely reverts to the original input text.
  */
 
+import {
+  APPROVED_DEPUTY_LABEL,
+  APPROVED_MUTAWALLI_AND_DEPUTY_LABEL,
+  APPROVED_MUTAWALLI_AND_SECRETARY_LABEL,
+  APPROVED_MUTAWALLI_LABEL,
+  APPROVED_SECRETARY_LABEL,
+} from './officialMarginConstants';
+import { processFinancialAmountsInText } from './financialAmounts';
+
 export type ProofreadMode = 'auto' | 'letter' | 'free_text' | 'general';
 
 export interface ProofreadOptions {
@@ -27,6 +36,7 @@ export interface ProofreadReport {
   revertedForSafety: boolean;
   appliedRules: string[];
   protectedCount: number;
+  warnings: string[];
 }
 
 const PUA_START = '\uE000';
@@ -38,6 +48,11 @@ const WB_R = '(?![\\p{L}\\u064B-\\u0652\\u0640])';
 
 // Official Iraqi entities & administrative abbreviations never to alter
 const BUILTIN_PROTECTED_ENTITIES = [
+  APPROVED_MUTAWALLI_AND_SECRETARY_LABEL,
+  APPROVED_MUTAWALLI_AND_DEPUTY_LABEL,
+  APPROVED_MUTAWALLI_LABEL,
+  APPROVED_SECRETARY_LABEL,
+  APPROVED_DEPUTY_LABEL,
   'الأمانة العامة للعتبة الحسينية المقدسة',
   'العتبة الحسينية المقدسة',
   'العتبة العباسية المقدسة',
@@ -52,6 +67,61 @@ const BUILTIN_PROTECTED_ENTITIES = [
 
 // Unambiguous single-word orthographic, hamza, ta-marbuta, phonetic & dictation lexicon
 const SINGLE_WORD_CORRECTIONS: ReadonlyArray<[string, string, string]> = [
+  // Official & institutional typo corrections
+  ['المتزولي', 'المتولي', 'تصحيح إملائي (المتولي)'],
+  ['المتزولى', 'المتولي', 'تصحيح إملائي (المتولي)'],
+  ['متزولي', 'متولي', 'تصحيح إملائي (المتولي)'],
+  ['جاكعة', 'جامعة', 'تصحيح اسم جهة (جامعة)'],
+  ['جاكعه', 'جامعة', 'تصحيح اسم جهة (جامعة)'],
+  ['الجاكعة', 'الجامعة', 'تصحيح اسم جهة (الجامعة)'],
+  ['الجاكعه', 'الجامعة', 'تصحيح اسم جهة (الجامعة)'],
+  ['كربلا', 'كربلاء', 'تصحيح اسم محافظة (كربلاء)'],
+  ['دايرة', 'دائرة', 'تصحيح إملائي'],
+  ['دايره', 'دائرة', 'تصحيح إملائي وتاء مربوطة'],
+
+  // Hamzat Wasl (avoid false hamzas on Masdar Khumasi/Sudasi nouns)
+  ['إستلام', 'استلام', 'همزة الوصل'],
+  ['الإستلام', 'الاستلام', 'همزة الوصل'],
+  ['أستلام', 'استلام', 'همزة الوصل'],
+  ['إستمرار', 'استمرار', 'همزة الوصل'],
+  ['الإستمرار', 'الاستمرار', 'همزة الوصل'],
+  ['إستمرارية', 'استمرارية', 'همزة الوصل'],
+  ['إستمراريه', 'استمرارية', 'همزة الوصل والتاء المربوطة'],
+  ['الإستمرارية', 'الاستمرارية', 'همزة الوصل'],
+  ['أستمرارية', 'استمرارية', 'همزة الوصل'],
+  ['إتخاذ', 'اتخاذ', 'همزة الوصل'],
+  ['الإتخاذ', 'الاتخاذ', 'همزة الوصل'],
+  ['إنفكاك', 'انفكاك', 'همزة الوصل'],
+  ['الإنفكاك', 'الانفكاك', 'همزة الوصل'],
+  ['إلتحاق', 'التحاق', 'همزة الوصل'],
+  ['الإلتحاق', 'الالتحاق', 'همزة الوصل'],
+  ['إنتهاء', 'انتهاء', 'همزة الوصل'],
+  ['الإنتهاء', 'الانتهاء', 'همزة الوصل'],
+  ['إستحقاق', 'استحقاق', 'همزة الوصل'],
+  ['الإستحقاق', 'الاستحقاق', 'همزة الوصل'],
+  ['إستخدام', 'استخدام', 'همزة الوصل'],
+  ['الإستخدام', 'الاستخدام', 'همزة الوصل'],
+  ['إستفسار', 'استفسار', 'همزة الوصل'],
+  ['إعتماد', 'اعتماد', 'همزة الوصل'],
+  ['الإعتماد', 'الاعتماد', 'همزة الوصل'],
+  ['إحتساب', 'احتساب', 'همزة الوصل'],
+  ['الإحتساب', 'الاحتساب', 'همزة الوصل'],
+  ['إعتيادية', 'اعتيادية', 'همزة الوصل'],
+  ['إعتياديه', 'اعتيادية', 'همزة الوصل والتاء المربوطة'],
+  ['الإعتيادية', 'الاعتيادية', 'همزة الوصل'],
+  ['إستثنائية', 'استثنائية', 'همزة الوصل'],
+  ['الإستثنائية', 'الاستثنائية', 'همزة الوصل'],
+  ['إبتداء', 'ابتداء', 'همزة الوصل'],
+  ['إنتقال', 'انتقال', 'همزة الوصل'],
+  ['بإسم', 'باسم', 'همزة الوصل'],
+  ['أصدار', 'إصدار', 'همزة القطع'],
+  ['أعلام', 'إعلام', 'همزة القطع'],
+  ['أدارة', 'إدارة', 'همزة القطع'],
+  ['أدارية', 'إدارية', 'همزة القطع'],
+  ['أيفاد', 'إيفاد', 'همزة القطع'],
+  ['أجازة', 'إجازة', 'همزة القطع'],
+  ['أحالة', 'إحالة', 'همزة القطع'],
+
   // Hamzas & common admin vocabulary
   ['ايفاد', 'إيفاد', 'همزة القطع'],
   ['الايفاد', 'الإيفاد', 'همزة القطع'],
@@ -411,7 +481,20 @@ const SINGLE_WORD_CORRECTIONS: ReadonlyArray<[string, string, string]> = [
   ['لمتابعه', 'لمتابعة', 'التاء المربوطة'],
   ['لمراجعه', 'لمراجعة', 'التاء المربوطة'],
   ['للتاكد', 'للتأكد', 'إملاء الهمزة'],
-  ['للتاكيد', 'لتأكيد', 'إملاء الهمزة'],
+  ['للتاكيد', 'للتأكيد', 'إملاء الهمزة'],
+  ['لامانع', 'لا مانع', 'فصل الكلمات'],
+  ['لاسيما', 'لا سيما', 'فصل الكلمات'],
+  ['بناءعلي', 'بناءً على', 'فصل الكلمات والتنوين'],
+  ['بناءعلى', 'بناءً على', 'فصل الكلمات والتنوين'],
+  ['فيمايلي', 'فيما يلي', 'فصل الكلمات'],
+  ['فياي', 'في أي', 'فصل الكلمات'],
+  ['فيهذا', 'في هذا', 'فصل الكلمات'],
+  ['فيهذه', 'في هذه', 'فصل الكلمات'],
+  ['منقبل', 'من قبل', 'فصل الكلمات'],
+  ['منأجل', 'من أجل', 'فصل الكلمات'],
+  ['منخلال', 'من خلال', 'فصل الكلمات'],
+  ['معالتقدير', 'مع التقدير', 'فصل الكلمات'],
+  ['ولكمالشكر', 'ولكم الشكر', 'فصل الكلمات'],
 
   // Safe Feminine Nouns & Adjectives: Ha -> Ta Marbuta (never colliding with masc "-ه" pronoun!)
   ['وزارة', 'وزارة', 'سليم'],
@@ -685,33 +768,43 @@ function escapeRegExp(str: string): string {
 interface MaskedPayload {
   maskedText: string;
   tokens: string[];
-  protectedLiterals: string[];
+  phaseALiterals: string[];
 }
 
-function protectSensitiveSegments(
+function applyMaskOutsideExisting(
+  text: string,
+  rx: RegExp,
+  tokens: string[],
+  literalsToRecord?: string[],
+): string {
+  const parts = text.split(/(\uE000P\d+\uE001)/g);
+  for (let i = 0; i < parts.length; i++) {
+    if (!parts[i] || parts[i].startsWith(PUA_START)) continue;
+    parts[i] = parts[i].replace(rx, (m) => {
+      if (!m) return m;
+      const idx = tokens.length;
+      tokens.push(m);
+      if (literalsToRecord) {
+        literalsToRecord.push(m);
+      }
+      return `${PUA_START}P${idx}${PUA_END}`;
+    });
+  }
+  return parts.join('');
+}
+
+/**
+ * Phase A masking: protects names, employee IDs, book numbers, dates, durations,
+ * official entities, abbreviations (ق.ظ / ب.ظ), URLs, and template syntax BEFORE
+ * financial amount processing runs so none of them are ever misread as money.
+ */
+function protectNonFinancialEntities(
   input: string,
   extraProtected: string[] = [],
 ): MaskedPayload {
   const tokens: string[] = [];
-  const protectedLiterals: string[] = [];
+  const phaseALiterals: string[] = [];
   let working = input;
-
-  const maskValue = (match: string): string => {
-    if (!match) return match;
-    const idx = tokens.length;
-    tokens.push(match);
-    protectedLiterals.push(match);
-    return `${PUA_START}P${idx}${PUA_END}`;
-  };
-
-  const applyMaskOutsideExisting = (text: string, rx: RegExp): string => {
-    const parts = text.split(/(\uE000P\d+\uE001)/g);
-    for (let i = 0; i < parts.length; i++) {
-      if (!parts[i] || parts[i].startsWith(PUA_START)) continue;
-      parts[i] = parts[i].replace(rx, (m) => maskValue(m));
-    }
-    return parts.join('');
-  };
 
   // 1. Mask caller-supplied exact sensitive tokens FIRST (longest first)
   const sortedExtra = Array.from(
@@ -724,54 +817,79 @@ function protectSensitiveSegments(
 
   for (const val of sortedExtra) {
     const escaped = escapeRegExp(val);
-    // Avoid matching a 1-2 digit employee ID / book number in the middle of a longer number
     const rx = /^\d+$/.test(val)
       ? new RegExp(`(?<!\\d)${escaped}(?!\\d)`, 'g')
       : new RegExp(escaped, 'g');
-    working = applyMaskOutsideExisting(working, rx);
+    working = applyMaskOutsideExisting(working, rx, tokens, phaseALiterals);
   }
 
   // 2. Mask built-in protected official entities verbatim
   for (const entity of BUILTIN_PROTECTED_ENTITIES) {
     if (!working.includes(entity)) continue;
     const rx = new RegExp(escapeRegExp(entity), 'g');
-    working = applyMaskOutsideExisting(working, rx);
+    working = applyMaskOutsideExisting(working, rx, tokens, phaseALiterals);
   }
 
-  // 3. Structural protected patterns (never mutate template syntax, names with IDs, dates, plates, abbreviations, currency)
-  const structuralPatterns: RegExp[] = [
+  // 3. Structural non-financial patterns
+  const nonFinancialPatterns: RegExp[] = [
     // Template placeholders like {{key}}
     /\{\{\s*[a-zA-Z0-9_]+\s*\}\}/g,
     // Official staff tuple: اللقب (الاسم الكامل / الرقم الوظيفي (...)) with nested-paren support
     /(?:الشيخ الدكتور|الدكتور الشيخ|السيد|الست|السائق|القارئ|المصور|الحاج|الشيخ|الدكتور|الأستاذ|المحاسب|المهندس)\s*\((?:[^()\n]|\([^()\n]*\))+\)/g,
-    // Employee ID marker: (الرقم الوظيفي (123)) or الرقم الوظيفي (123)
+    // Employee ID marker: (الرقم الوظيفي (123)) or الرقم الوظيفي (123) or الرقم الوظيفي 123
     /\(?\s*الرقم الوظيفي\s*(?:\([^)\n]+\)|[\d٠-٩]+)\s*\)?/g,
     // Time abbreviations (ق.ظ) / (ب.ظ)
     /\(\s*(?:ق\.ظ|ب\.ظ)\s*\)|(?<![\p{L}])(?:ق\.ظ|ب\.ظ)(?![\p{L}])/gu,
-    // Parenthesized book numbers & vehicle plates/types (keep surrounding Arabic grammar inspectable!)
-    /(?<=(?:العدد|المرقمة|نوع)\s*)\([^)\n]+\)/g,
+    // Parenthesized book numbers & vehicle plates/types
+    /(?<=(?:ذي\s+العدد|ذات\s+العدد|بالعدد|العدد|رقم\s+الكتاب|الكتاب\s+المرقم|المرقمة|المرقم|نوع)\s*)\([^)\n]+\)/g,
+    // Unparenthesized book numbers immediately following book-number cues (e.g. "ذي العدد 400", "العدد 400/2")
+    /(?<=(?:ذي|ذات)\s+العدد\s+|بالعدد\s+|العدد\s+|رقم\s+الكتاب\s+|الكتاب\s+المرقم\s+|المرقمة\s+|المرقم\s+)[\d٠-٩]+(?:[/-][\d٠-٩]+)*/g,
+    // Explicit non-financial durations and object counts
+    /\(?[\d٠-٩]+\)?\s+(?:يوماً|يوما|يوم|أيام|ايام|أشهر|اشهر|شهر|سنوات|سنة|ساعات|ساعة|دقائق|دقيقة|كتاب|كتب|نسخة|نسخ|مادة|مواد|فقرة|فقرات|درجة|شخص|أشخاص|منتسب|منتسبين)/g,
     // Ellipsis placeholders (...) / (…) / (.../.../...)
     /\(\s*(?:\.{2,}|…)(?:\/(?:\.{2,}|…))*\s*\)/g,
-    // Dates YYYY-MM-DD or DD/MM/YYYY (Western or Arabic-Indic digits)
-    /\b\d{4}-\d{1,2}-\d{1,2}\b/g,
-    /(?<![\d\u0660-\u0669])[\d\u0660-\u0669]{1,2}\s*\/\s*[\d\u0660-\u0669]{1,2}\s*\/\s*[\d\u0660-\u0669]{4}(?![\d\u0660-\u0669])/g,
-    // Currency tafqeet clauses: فقط ... لا غير
-    /فقط\s+[^()\n]+?\s+لا\s+غير/g,
-    // Explicit currency digit + دينار
-    /[\d,.\u0660-\u0669]+\s+دينار(?:\s+عراقي)?/g,
-    // Comma/decimal formatted numbers (e.g. 250,000 or 1,500.50) kept intact as a single unit
-    /(?<![\d\u0660-\u0669])[\d\u0660-\u0669]+(?:[.,٬][\d\u0660-\u0669]+)+(?![\d\u0660-\u0669])/g,
-    // URLs, emails, and Latin/numeric tokens (codes, plate symbols)
+    // Dates YYYY-MM-DD, YYYY/MM/DD, DD/MM/YYYY, DD-MM-YYYY (Western or Arabic-Indic)
+    /(?<![\d\u0660-\u0669])[\d\u0660-\u0669]{4}\s*[/-]\s*[\d\u0660-\u0669]{1,2}\s*[/-]\s*[\d\u0660-\u0669]{1,2}(?![\d\u0660-\u0669])/g,
+    /(?<![\d\u0660-\u0669])[\d\u0660-\u0669]{1,2}\s*[/-]\s*[\d\u0660-\u0669]{1,2}\s*[/-]\s*[\d\u0660-\u0669]{4}(?![\d\u0660-\u0669])/g,
+    // URLs & emails
     /https?:\/\/[^\s)]+/gi,
     /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g,
-    /[A-Za-z0-9][A-Za-z0-9\-_/.]*[0-9]|[0-9]+/g,
   ];
 
-  for (const rx of structuralPatterns) {
-    working = applyMaskOutsideExisting(working, rx);
+  for (const rx of nonFinancialPatterns) {
+    working = applyMaskOutsideExisting(working, rx, tokens, phaseALiterals);
   }
 
-  return { maskedText: working, tokens, protectedLiterals };
+  return { maskedText: working, tokens, phaseALiterals };
+}
+
+/**
+ * Phase B masking: runs AFTER financial amounts are verified & formatted into
+ * "(400,000) أربعمائة ألف دينار", protecting all currency phrases and standalone numbers
+ * from downstream lexical/grammar transformations.
+ */
+function protectRemainingNumbersAndAmounts(
+  text: string,
+  tokens: string[],
+): string {
+  const numericPatterns: RegExp[] = [
+    // Unified financial amount: (400,000) أربعمائة ألف دينار ...
+    /\([\d,.]+\)\s+[^\n()،.؛]+?\s+(?:دينار(?:\s+عراقي)?|دولار(?:\s+أمريكي)?|يورو)(?:\s+و[^\n()،.؛]+?\s+(?:فلساً|سنتاً))?/gu,
+    // Legacy currency tafqeet clauses: فقط ... لا غير
+    /فقط\s+[^()\n]+?\s+لا\s+غير/g,
+    // Explicit currency digit + دينار / دولار / يورو
+    /[\d,.\u0660-\u0669]+\s+(?:دينار(?:\s+عراقي)?|دولار(?:\s+أمريكي)?|يورو)/g,
+    // Comma/decimal formatted numbers kept intact
+    /(?<![\d\u0660-\u0669])[\d\u0660-\u0669]+(?:[.,٬][\d\u0660-\u0669]+)+(?![\d\u0660-\u0669])/g,
+    // Latin/numeric tokens & bare numbers
+    /[A-Za-z0-9][A-Za-z0-9\-_/.]*[0-9]|[0-9]+|[\u0660-\u0669]+/g,
+  ];
+
+  let working = text;
+  for (const rx of numericPatterns) {
+    working = applyMaskOutsideExisting(working, rx, tokens);
+  }
+  return working;
 }
 
 function unmaskSegments(masked: string, tokens: string[]): string {
@@ -815,11 +933,26 @@ function applyContextualGrammarRules(
     'لفظ الجلالة',
   );
 
-  // 2. Administrative fixed phrase & phonetic corrections
+  // 2. Administrative fixed phrase, entity & phonetic corrections
   replaceWithLog(
     new RegExp(`${WB_L}بغض\\s+النضر${WB_R}`, 'g'),
     'بغض النظر',
     'إملاء صوتي',
+  );
+  replaceWithLog(
+    new RegExp(`${WB_L}(?:العتبة|العتبه)\\s+(?:الحسيني|الحسينيه)\\s+(?:المقدسه|المقدسة)${WB_R}`, 'g'),
+    'العتبة الحسينية المقدسة',
+    'تصحيح اسم جهة رسمية',
+  );
+  replaceWithLog(
+    new RegExp(`${WB_L}النجف\\s+الاشرف${WB_R}`, 'g'),
+    'النجف الأشرف',
+    'تصحيح اسم محافظة',
+  );
+  replaceWithLog(
+    new RegExp(`${WB_L}كربلاء\\s+المقدسه${WB_R}`, 'g'),
+    'كربلاء المقدسة',
+    'تصحيح اسم محافظة',
   );
   replaceWithLog(
     new RegExp(`${WB_L}كتابكم\\s+(?:ذات|ذو)\\s+العدد${WB_R}`, 'g'),
@@ -852,6 +985,63 @@ function applyContextualGrammarRules(
     'ضبط الهمزة والإعراب',
   );
 
+  // Connected & split Arabic words (without touching person names/surnames)
+  replaceWithLog(
+    new RegExp(`${WB_L}ب\\s+(شأن|شان)${WB_R}`, 'g'),
+    'بشأن',
+    'وصل الكلمات',
+  );
+  replaceWithLog(
+    new RegExp(`${WB_L}ل\\s+(غرض|إصدار|اصدار|إعلام|اعلام|تنظيم|تجهيز|صرف|شراء|مراجعة|مراجعه|متابعة|متابعه|معالجة|معالجه|تأمين|تامين|بيان|التفضل|تفضل|أمر|امر)${WB_R}`, 'g'),
+    (_m, w: string) => `ل${w}`,
+    'وصل الكلمات',
+  );
+  replaceWithLog(
+    new RegExp(`${WB_L}ب\\s+(العدد|التاريخ|الموضوع|المبلغ|الاسم|العنوان|الموافقة|الموافقه|التفضل|العمل|الشكر|التقدير|الإشارة|الاشارة|النظر|النضر|الخصوص)${WB_R}`, 'g'),
+    (_m, w: string) => `ب${w}`,
+    'وصل الكلمات',
+  );
+  replaceWithLog(
+    new RegExp(`${WB_L}في\\s+ما\\s+(يلي|يلى|يتعلق|يخص)${WB_R}`, 'g'),
+    (_m, w: string) => `فيما ${w === 'يلى' ? 'يلي' : w}`,
+    'وصل الكلمات',
+  );
+  replaceWithLog(
+    new RegExp(`${WB_L}من\\s+ما\\s+(يتعلق|يخص|ذكر|ورد|يلي)${WB_R}`, 'g'),
+    'مما $1',
+    'وصل الكلمات',
+  );
+  replaceWithLog(
+    new RegExp(`${WB_L}عن\\s+ما\\s+(ذكر|ورد|سبق|تقدم)${WB_R}`, 'g'),
+    'عما $1',
+    'وصل الكلمات',
+  );
+  replaceWithLog(
+    new RegExp(`${WB_L}(?:إشارة|اشارة|إشاره)\\s*(?:إلى|الى|الي)${WB_R}`, 'g'),
+    'إشارة إلى',
+    'فصل الكلمات والهمزة',
+  );
+  replaceWithLog(
+    new RegExp(`${WB_L}(?:بالإضافة|بالاضافة|بلاضافة|بلاضافه)\\s*(?:إلى|الى|الي)${WB_R}`, 'g'),
+    'بالإضافة إلى',
+    'فصل الكلمات والهمزة',
+  );
+  replaceWithLog(
+    new RegExp(`${WB_L}(?:إضافة|اضافة)\\s*(?:إلى|الى|الي)${WB_R}`, 'g'),
+    'إضافة إلى',
+    'فصل الكلمات والهمزة',
+  );
+  replaceWithLog(
+    new RegExp(`${WB_L}(?:استناداً|استنادا|إستناداً|إستنادا)\\s*(?:إلى|الى|الي)${WB_R}`, 'g'),
+    'استناداً إلى',
+    'فصل الكلمات والتنوين',
+  );
+  replaceWithLog(
+    new RegExp(`${WB_L}(?:نظراً|نظرا|نضراً|نضرا)\\s*(?:إلى|الى|الي)${WB_R}`, 'g'),
+    'نظراً إلى',
+    'فصل الكلمات والتنوين',
+  );
+
   // 3. Context-sensitive preposition "على" (written mistakenly as "علي" after governing words; never touches a standalone person name)
   replaceWithLog(
     new RegExp(
@@ -881,11 +1071,18 @@ function applyContextualGrammarRules(
   );
   replaceWithLog(
     new RegExp(
-      `${WB_L}الي\\s+(?:محافظة|محافظه|قضاء|قسم|شعبة|شعبه|وحدة|وحده|مديرية|مديريه|دائرة|دائره|وزارة|وزاره|مكتب|لجنة|لجنه|السيد|السادة|الساده|الست|الدكتور|الشيخ|الأخوة|الاخوة|المسؤولين|المنتسبين|يوم|تاريخ|حين|جانب|نهاية|نهايه|مقر|مقره|العتبة|العتبه)`,
+      `${WB_L}الي\\s+(?:محافظة|محافظه|قضاء|قسم|شعبة|شعبه|وحدة|وحده|مديرية|مديريه|دائرة|دائره|وزارة|وزاره|مكتب|لجنة|لجنه|جامعة|جامعه|الجامعة|الجامعه|كلية|كليه|الكلية|الكليه|معهد|المعهد|مستشفى|مستشفي|المستشفى|مؤسسة|مؤسسه|المؤسسة|شركة|شركه|الشركة|دار|مركز|المركز|السيد|السادة|الساده|الست|الدكتور|الشيخ|الأخوة|الاخوة|المسؤولين|المنتسبين|يوم|تاريخ|حين|جانب|نهاية|نهايه|مقر|مقره|العتبة|العتبه|الأمانة|الامانة)`,
       'g',
     ),
     (m) => m.replace(/^الي/, 'إلى'),
     'تصحيح حرف الجر (إلى)',
+  );
+
+  // 4b. Arabic conjunction "و" must attach directly to the following Arabic word ("و استلام" -> "واستلام")
+  replaceWithLog(
+    new RegExp(`${WB_L}و[ \\t]+([\\p{Script=Arabic}])`, 'gu'),
+    'و$1',
+    'وصل واو العطف',
   );
 
   // 5. Required Tanwin-Fath collocations ("بناء على", "نظرا ل", etc.)
@@ -1030,15 +1227,41 @@ function applySingleWordLexicon(text: string, rulesLog: Set<string>): string {
         rulesLog.add(hit.rule);
         return hit.target;
       }
-      // Safely handle conjunction "و" prefixed onto known definite ("ال...") or mistyped ("بل...") words
-      if (word.startsWith('و') && word.length >= 5) {
+      // Safely handle single-letter prefixes (و، ب، ك، ف) attached to known misspelled stems
+      const firstChar = word[0];
+      if (word.length >= 5 && (firstChar === 'و' || firstChar === 'ب' || firstChar === 'ك' || firstChar === 'ف')) {
         const stem = word.slice(1);
-        if (stem.startsWith('ال') || stem.startsWith('بل') || stem.startsWith('لا')) {
+        const isDefiniteStem =
+          stem.startsWith('ال') || stem.startsWith('الأ') || stem.startsWith('الإ');
+        const ambiguousPronounStems =
+          stem.length <= 4 &&
+          stem.endsWith('ه') &&
+          !stem.startsWith('ا') &&
+          !stem.startsWith('إ') &&
+          !stem.startsWith('أ');
+        if (
+          (firstChar === 'و' && !ambiguousPronounStems) ||
+          (firstChar !== 'و' && isDefiniteStem)
+        ) {
           const stemHit = SINGLE_WORD_MAP.get(stem);
           if (stemHit) {
             rulesLog.add(stemHit.rule);
-            return `و${stemHit.target}`;
+            return `${firstChar}${stemHit.target}`;
           }
+        }
+      }
+      // Handle attached preposition "لـ" + definite "ل..." (e.g. للموافقه -> للموافقة، للاداره -> للإدارة)
+      if (word.startsWith('لل') && word.length >= 6) {
+        const reconstructedDefinite = `ا${word.slice(1)}`;
+        const stemHit = SINGLE_WORD_MAP.get(reconstructedDefinite);
+        if (
+          stemHit &&
+          (stemHit.target.startsWith('ا') ||
+            stemHit.target.startsWith('إ') ||
+            stemHit.target.startsWith('أ'))
+        ) {
+          rulesLog.add(stemHit.rule);
+          return `ل${stemHit.target.slice(1)}`;
         }
       }
       return word;
@@ -1112,6 +1335,104 @@ function fixArabicPunctuationAndSpacing(
   return out;
 }
 
+function normalizeApprovedOfficialTitles(
+  text: string,
+  rulesLog: Set<string>,
+): string {
+  // Process line-by-line so addressee ("إلى / ...") and CC ("نسخة منه إلى") lines stay untouched
+  const lines = text.split('\n');
+  const updated = lines.map((line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return line;
+
+    // Never overwrite addressee headers (e.g. "إلى / سماحة المتولي الشرعي المحترم") or CC lines
+    if (
+      /^(?:إلى|الى)\s*[/／:-]/u.test(trimmed) ||
+      /^نسخ[ةه]\s+منه\s+(?:إلى|الى)/u.test(trimmed)
+    ) {
+      return line.replace(/المتزول[يى]/gu, 'المتولي');
+    }
+
+    const placeholders: string[] = [];
+    const stash = (value: string): string => {
+      const idx = placeholders.push(value) - 1;
+      return `\uE010${idx}\uE011`;
+    };
+
+    let out = line;
+    const apply = (
+      rx: RegExp,
+      replacer: (...args: string[]) => string,
+      ruleLabel: string,
+    ) => {
+      const next = out.replace(rx, (...args) => {
+        rulesLog.add(ruleLabel);
+        return replacer(...(args as string[]));
+      });
+      out = next;
+    };
+
+    // 1. Dual margins: المتولي والأمين
+    apply(
+      /(هامش|بهامش|تأشير[ةه]|توجيه)\s+(?:السيد\s+|سماح[ةه]\s+)?المتز?[وؤ]?لي(?:\s+الشرعي)?(?:\s+للعتب[ةه]\s+الحسيني[ةه]\s+المقدس[ةه])?(?:\s*\(\s*دام\s+عزه\s*\))?\s+و(?:جناب\s+|حضرة\s+|السيد\s+)?(?:ال[أا]مين\s+العام|ال[أا]مين)(?:\s+للعتب[ةه]\s+الحسيني[ةه]\s+المقدس[ةه])?(?:\s*\(\s*دامت\s+بركاته\s*\))?/gu,
+      (_m, cue) => `${cue} ${stash(APPROVED_MUTAWALLI_AND_SECRETARY_LABEL)}`,
+      'توحيد أسماء أصحاب الهوامش المعتمدة',
+    );
+
+    // 2. Dual margins: المتولي والنائب
+    apply(
+      /(هامش|بهامش|تأشير[ةه]|توجيه)\s+(?:السيد\s+|سماح[ةه]\s+)?المتز?[وؤ]?لي(?:\s+الشرعي)?(?:\s+للعتب[ةه]\s+الحسيني[ةه]\s+المقدس[ةه])?(?:\s*\(\s*دام\s+عزه\s*\))?\s+و(?:جناب\s+|حضرة\s+|السيد\s+)?(?:نائب\s+ال[أا]مين\s+العام|النائب)(?:\s+للعتب[ةه]\s+الحسيني[ةه]\s+المقدس[ةه])?(?:\s*\(\s*دام\s+توفيقه\s*\))?/gu,
+      (_m, cue) => `${cue} ${stash(APPROVED_MUTAWALLI_AND_DEPUTY_LABEL)}`,
+      'توحيد أسماء أصحاب الهوامش المعتمدة',
+    );
+
+    // 3. Single margin cues (هامش / بهامش / تأشيرة / توجيه)
+    apply(
+      /(هامش|بهامش|تأشير[ةه]|توجيه)\s+(?:جناب\s+|حضرة\s+|السيد\s+)*(?:نائب\s+ال[أا]مين\s+العام|معاون\s+ال[أا]مين\s+العام|النائب)(?:\s+للعتب[ةه]\s+الحسيني[ةه]\s+المقدس[ةه])?(?:\s*\(\s*دام\s+توفيقه\s*\))?/gu,
+      (_m, cue) => `${cue} ${stash(APPROVED_DEPUTY_LABEL)}`,
+      'توحيد أسماء أصحاب الهوامش المعتمدة',
+    );
+    apply(
+      /(هامش|بهامش|تأشير[ةه]|توجيه)\s+(?:جناب\s+|حضرة\s+|السيد\s+)*ال[أا]مين\s+العام(?:\s+للعتب[ةه]\s+الحسيني[ةه]\s+المقدس[ةه])?(?:\s*\(\s*دامت\s+بركاته\s*\))?/gu,
+      (_m, cue) => `${cue} ${stash(APPROVED_SECRETARY_LABEL)}`,
+      'توحيد أسماء أصحاب الهوامش المعتمدة',
+    );
+    apply(
+      /(هامش|بهامش|تأشير[ةه]|توجيه)\s+(?:سماح[ةه]\s+|السيد\s+)*المتز?[وؤ]?لي(?:\s+الشرعي)?(?:\s+للعتب[ةه]\s+الحسيني[ةه]\s+المقدس[ةه])?(?:\s*\(\s*دام\s+عزه\s*\))?/gu,
+      (_m, cue) => `${cue} ${stash(APPROVED_MUTAWALLI_LABEL)}`,
+      'توحيد أسماء أصحاب الهوامش المعتمدة',
+    );
+
+    // 4. Full institutional title mentions anywhere else (excluding "مكتب ..." / "... المحترم" / "... الموقر")
+    apply(
+      /(?:جناب\s+|حضرة\s+)?(?:السيد\s+)?نائب\s+ال[أا]مين\s+العام\s+للعتب[ةه]\s+الحسيني[ةه]\s+المقدس[ةه](?:\s*\(\s*دام\s+توفيقه\s*\))?(?!\s*(?:المحترم|الموقر|المكرم))/gu,
+      () => stash(APPROVED_DEPUTY_LABEL),
+      'توحيد أسماء أصحاب الهوامش المعتمدة',
+    );
+    apply(
+      /(?<!مكتب\s+)(?<!مدير\s+)(?<!نائب\s+)(?<!معاون\s+)(?:جناب\s+|حضرة\s+)?(?:السيد\s+)?ال[أا]مين\s+العام\s+للعتب[ةه]\s+الحسيني[ةه]\s+المقدس[ةه](?:\s*\(\s*دامت\s+بركاته\s*\))?(?!\s*(?:المحترم|الموقر|المكرم))/gu,
+      () => stash(APPROVED_SECRETARY_LABEL),
+      'توحيد أسماء أصحاب الهوامش المعتمدة',
+    );
+    apply(
+      /(?<!مكتب\s+)(?:سماح[ةه]\s+)?المتز?[وؤ]?لي\s+الشرعي\s+للعتب[ةه]\s+الحسيني[ةه]\s+المقدس[ةه](?:\s*\(\s*دام\s+عزه\s*\))?(?!\s*(?:المحترم|الموقر|المكرم))/gu,
+      () => stash(APPROVED_MUTAWALLI_LABEL),
+      'توحيد أسماء أصحاب الهوامش المعتمدة',
+    );
+
+    // 5. Fix stray typo المتزولي anywhere remaining on the line
+    out = out.replace(/المتزول[يى]/gu, () => {
+      rulesLog.add('تصحيح إملائي (المتولي)');
+      return 'المتولي';
+    });
+
+    // Unstash canonical phrases
+    return out.replace(/\uE010(\d+)\uE011/g, (_m, idx) => placeholders[Number(idx)] ?? '');
+  });
+
+  return updated.join('\n');
+}
+
 /**
  * Core unified proofreading entrypoint used across the entire app.
  * Synchronous, fast (< 2ms), non-destructive, and guaranteed safe against empty/corrupted output.
@@ -1128,25 +1449,40 @@ export function proofreadArabicOutput(
       revertedForSafety: false,
       appliedRules: [],
       protectedCount: 0,
+      warnings: [],
     };
   }
 
   const mode: ProofreadMode = options.mode ?? 'auto';
-  const extraProtected = options.protectedValues ?? [];
+  const extraProtected = Array.isArray(options.protectedValues)
+    ? options.protectedValues
+    : [];
   const appliedRules = new Set<string>();
 
   try {
-    // Stage 1 & 2: Identify & mask fixed/sensitive segments
-    const { maskedText, tokens, protectedLiterals } = protectSensitiveSegments(
-      raw,
+    // Stage 0: Canonicalize approved official margin-owner titles (المتولي/المتزولي، الأمين العام، النائب)
+    const canonicalized = normalizeApprovedOfficialTitles(raw, appliedRules);
+
+    // Stage 1A: Identify & mask non-financial sensitive segments (names, IDs, book numbers, dates, durations, entities)
+    const { maskedText: phaseAText, tokens, phaseALiterals } = protectNonFinancialEntities(
+      canonicalized,
       extraProtected,
     );
 
+    // Stage 2: Mandatory financial amounts processing (digits <-> words + match verification + alerts)
+    const financialResult = processFinancialAmountsInText(phaseAText);
+    for (const r of financialResult.appliedRules) {
+      appliedRules.add(r);
+    }
+
+    // Stage 1B: Protect verified currency expressions & standalone numbers before linguistic passes
+    const fullyMasked = protectRemainingNumbersAndAmounts(financialResult.text, tokens);
+
     // Stage 3: Proofread non-protected text (contextual grammar + lexicon + phonetics + light necessary diacritics)
-    let working = applyContextualGrammarRules(maskedText, appliedRules);
+    let working = applyContextualGrammarRules(fullyMasked, appliedRules);
     working = applySingleWordLexicon(working, appliedRules);
 
-    // Re-run contextual pass once in case a lexicon fix unlocked a grammar/preposition pair (e.g. "بلموافقه علي" -> "بالموافقة علي" -> "بالموافقة على")
+    // Re-run contextual pass once in case a lexicon fix unlocked a grammar/preposition pair
     working = applyContextualGrammarRules(working, appliedRules);
 
     // Stage 4: Punctuation & spacing polish
@@ -1172,6 +1508,7 @@ export function proofreadArabicOutput(
         revertedForSafety: true,
         appliedRules: [],
         protectedCount: tokens.length,
+        warnings: financialResult.warnings,
       };
     }
 
@@ -1185,11 +1522,12 @@ export function proofreadArabicOutput(
         revertedForSafety: true,
         appliedRules: [],
         protectedCount: tokens.length,
+        warnings: financialResult.warnings,
       };
     }
 
-    // Verify EVERY masked protected token still appears verbatim in final output
-    for (const literal of protectedLiterals) {
+    // Verify EVERY Phase-A protected literal (names, IDs, book numbers, dates, entities) still appears verbatim
+    for (const literal of phaseALiterals) {
       if (!finalCandidate.includes(literal)) {
         return {
           text: raw,
@@ -1197,6 +1535,7 @@ export function proofreadArabicOutput(
           revertedForSafety: true,
           appliedRules: [],
           protectedCount: tokens.length,
+          warnings: financialResult.warnings,
         };
       }
     }
@@ -1207,6 +1546,7 @@ export function proofreadArabicOutput(
       revertedForSafety: false,
       appliedRules: Array.from(appliedRules),
       protectedCount: tokens.length,
+      warnings: financialResult.warnings,
     };
   } catch {
     // Stage 5 Fallback: Fail open — never block UI or drop user/AI text
@@ -1216,6 +1556,7 @@ export function proofreadArabicOutput(
       revertedForSafety: true,
       appliedRules: [],
       protectedCount: 0,
+      warnings: [],
     };
   }
 }

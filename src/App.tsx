@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { DEFAULT_NAMES } from './data/knowledgeBase';
 import { parseStaffList } from './lib/retrieval';
 import type { BaghdadNow } from './lib/baghdadTime';
 import {
@@ -57,10 +56,13 @@ import { SettingsView } from './components/SettingsView';
 import { ThemeCustomizerView } from './components/ThemeCustomizerView';
 import { LockScreen } from './components/LockScreen';
 import { OfflineBanner } from './components/OfflineBanner';
+import { LeavesView } from './components/LeavesView';
+import { OutgoingActionView } from './components/OutgoingActionView';
+import { ElectronicBookProvider } from './components/ElectronicBookContext';
 
 const FALLBACK_AUTH_LIMITS = {
   minUsernameLen: 2,
-  minOwnerPinLen: 4,
+  minOwnerPinLen: 12,
   minOwnerInitialPasswordLen: 12,
   minStandardPasswordLen: 8,
 };
@@ -94,7 +96,7 @@ export default function App() {
   const [storageNotice, setStorageNotice] = useState('');
 
   const [rawNames, setRawNames] = useState<string>(() =>
-    loadCustomNames(DEFAULT_NAMES),
+    loadCustomNames(''),
   );
 
   const [originalText, setOriginalText] = useState('');
@@ -104,6 +106,7 @@ export default function App() {
   const [chatHistory, setChatHistory] = useState<HistoryMessage[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  const [assistantWarnings, setAssistantWarnings] = useState<string[]>([]);
   const [clockOffsetMs, setClockOffsetMs] = useState(0);
   const clockOffsetRef = useRef(0);
   const activeAbortRef = useRef<AbortController | null>(null);
@@ -212,15 +215,26 @@ export default function App() {
   );
 
   const loadBookTemplatesModule = useCallback(async () => {
-    if (authStatus?.lockEnabled && !authStatus.authenticated) return;
+    if (!authStatus?.authenticated) return;
     setLoadingBookTemplates(true);
     try {
       const headers = authHeaders(false);
-      const [tplRes, letRes, vehRes] = await Promise.all([
+      const [tplRes, letRes, vehRes, staffRes] = await Promise.all([
         fetch('/api/book-templates', { cache: 'no-store', headers }),
         fetch('/api/generated-letters', { cache: 'no-store', headers }),
         fetch('/api/vehicles', { cache: 'no-store', headers }),
+        fetch('/api/staff-directory', { cache: 'no-store', headers }),
       ]);
+      if (
+        tplRes.status === 401 ||
+        letRes.status === 401 ||
+        vehRes.status === 401 ||
+        staffRes.status === 401
+      ) {
+        setSessionToken(null);
+        await refreshAuthStatus(null);
+        return;
+      }
       if (tplRes.ok) {
         const data = (await tplRes.json()) as {
           categories?: string[];
@@ -237,12 +251,18 @@ export default function App() {
         const data = (await vehRes.json()) as { vehicles?: VehicleRecord[] };
         if (Array.isArray(data.vehicles)) setVehicles(data.vehicles);
       }
+      if (staffRes.ok) {
+        const data = (await staffRes.json()) as { rawNames?: string };
+        if (typeof data.rawNames === 'string' && data.rawNames.trim()) {
+          setRawNames(data.rawNames);
+        }
+      }
     } catch {
       // Keep UI responsive offline
     } finally {
       setLoadingBookTemplates(false);
     }
-  }, [authHeaders, authStatus?.authenticated, authStatus?.lockEnabled]);
+  }, [authHeaders, authStatus?.authenticated, refreshAuthStatus]);
 
   useEffect(() => {
     void loadBookTemplatesModule();
@@ -279,7 +299,17 @@ export default function App() {
     } catch {
       // ignore network error on logout
     }
+    activeAbortRef.current?.abort();
     setSessionToken(null);
+    setBookTemplates([]);
+    setGeneratedLetters([]);
+    setVehicles([]);
+    setChatHistory([]);
+    setOriginalText('');
+    setCorrectedText('');
+    setSummaryText('');
+    setIsGeneralQuestion(false);
+    setError('');
     await refreshAuthStatus(null);
   }
 
@@ -315,9 +345,26 @@ export default function App() {
     saveCustomNames(value);
   }
 
-  function handleResetDefaultNames() {
-    setRawNames(DEFAULT_NAMES);
-    saveCustomNames(DEFAULT_NAMES);
+  async function handleResetDefaultNames() {
+    try {
+      const res = await fetch('/api/staff-directory', {
+        cache: 'no-store',
+        headers: authHeaders(false),
+      });
+      if (res.status === 401) {
+        setSessionToken(null);
+        await refreshAuthStatus(null);
+        return;
+      }
+      if (!res.ok) return;
+      const data = (await res.json()) as { rawNames?: string };
+      if (typeof data.rawNames === 'string' && data.rawNames.trim()) {
+        setRawNames(data.rawNames);
+        saveCustomNames(data.rawNames);
+      }
+    } catch {
+      // Keep current list intact when offline
+    }
   }
 
   // Dynamic Book Templates CRUD Handlers
@@ -783,6 +830,7 @@ export default function App() {
     setSummaryText('');
     setIsGeneralQuestion(false);
     setError('');
+    setAssistantWarnings([]);
   }
 
   // History handlers (30-item cap, per-user, backup restore)
@@ -842,18 +890,20 @@ export default function App() {
     setSummaryText(record.summaryText || '');
     setIsGeneralQuestion(false);
     setError('');
+    setAssistantWarnings([]);
     setActiveView('compose');
   }
 
   function handleManualApply(body: string, summary: string) {
     const rawBody = body.trim();
     const rawSummary = summary.trim();
-    const trimmedBody = rawBody
+    const bodyProofReport = rawBody
       ? proofreadArabicOutput(rawBody, {
           mode: 'letter',
           addTerminalPunctuation: true,
-        }).text
-      : '';
+        })
+      : null;
+    const trimmedBody = bodyProofReport ? bodyProofReport.text : '';
     const trimmedSummary = rawSummary
       ? proofreadArabicOutput(rawSummary, {
           mode: 'general',
@@ -864,6 +914,7 @@ export default function App() {
     setSummaryText(trimmedSummary);
     setIsGeneralQuestion(false);
     setError('');
+    setAssistantWarnings(bodyProofReport?.warnings ?? []);
     if (trimmedBody) {
       recordHistoryEntry({
         operationType: 'نسخ يدوي',
@@ -926,7 +977,6 @@ export default function App() {
         body: JSON.stringify({
           userRequest: trimmed,
           history: chatHistory,
-          rawNames,
           memory: activeMemoryPayload,
           previousLetter,
           quickAction,
@@ -934,7 +984,8 @@ export default function App() {
       });
 
       if (res.status === 401) {
-        await refreshAuthStatus();
+        setSessionToken(null);
+        await refreshAuthStatus(null);
         throw new Error('انتهت جلسة الدخول أو التطبيق مقفل. يرجى تسجيل الدخول أولاً.');
       }
 
@@ -956,6 +1007,9 @@ export default function App() {
         detectedType?: string;
         modelUsed?: string;
         error?: unknown;
+        verification?: {
+          warnings?: unknown;
+        };
         dateInfo?: {
           now?: BaghdadNow;
         };
@@ -1001,11 +1055,17 @@ export default function App() {
 
       const summary = typeof data.summary === 'string' ? data.summary.trim() : '';
       const general = Boolean(data.isGeneralQuestion);
+      const serverWarnings = Array.isArray(data.verification?.warnings)
+        ? data.verification.warnings.filter(
+            (w): w is string => typeof w === 'string' && w.trim().length > 0,
+          )
+        : [];
 
       setOriginalText(trimmed);
       setCorrectedText(reply);
       setSummaryText(summary);
       setIsGeneralQuestion(general);
+      setAssistantWarnings(serverWarnings);
 
       setChatHistory((prev) => [
         ...prev,
@@ -1079,8 +1139,8 @@ export default function App() {
     }
   }
 
-  // Show lock screen only when lock is explicitly enabled and user is not authenticated
-  if (authStatus?.lockEnabled && !authStatus.authenticated) {
+  // Require authentication to match mandatory fail-closed server auth
+  if (authStatus && !authStatus.authenticated) {
     return (
       <LockScreen
         authStatus={authStatus}
@@ -1095,7 +1155,8 @@ export default function App() {
   const pendingCount = (memory.pendingSuggestions ?? []).length;
 
   return (
-    <div className="flex min-h-screen bg-transparent text-ink">
+    <ElectronicBookProvider>
+      <div className="flex min-h-screen bg-transparent text-ink">
       {/* Collapsible 3D Tactile Sidebar */}
       <Sidebar
         activeView={activeView}
@@ -1125,7 +1186,10 @@ export default function App() {
 
         <main
           className={`mx-auto w-full flex-1 px-4 py-6 sm:px-8 sm:py-9 ${
-            activeView === 'compose' || activeView === 'bookTemplates'
+            activeView === 'compose' ||
+            activeView === 'bookTemplates' ||
+            activeView === 'leaves' ||
+            activeView === 'outgoingAction'
               ? 'max-w-[1440px]'
               : 'max-w-6xl'
           }`}
@@ -1137,10 +1201,13 @@ export default function App() {
               summaryText={summaryText}
               loading={loading}
               error={error}
+              assistantWarnings={assistantWarnings}
               processingMode={processingMode}
               rawNames={rawNames}
               clockOffsetMs={clockOffsetMs}
               vehicles={vehicles}
+              authHeaders={authHeaders}
+              onRecordHistory={recordHistoryEntry}
               onOpenVehiclesManager={handleOpenVehiclesManager}
               onOriginalChange={(val) => {
                 setOriginalText(val);
@@ -1151,6 +1218,18 @@ export default function App() {
               onSubmit={handleSubmit}
               onManualApply={handleManualApply}
               onClear={handleClearRectangles}
+            />
+          )}
+
+          {activeView === 'leaves' && (
+            <LeavesView rawNames={rawNames} clockOffsetMs={clockOffsetMs} />
+          )}
+
+          {activeView === 'outgoingAction' && (
+            <OutgoingActionView
+              authHeaders={authHeaders}
+              clockOffsetMs={clockOffsetMs}
+              onRecordHistory={recordHistoryEntry}
             />
           )}
 
@@ -1248,5 +1327,6 @@ export default function App() {
         </main>
       </div>
     </div>
+    </ElectronicBookProvider>
   );
 }

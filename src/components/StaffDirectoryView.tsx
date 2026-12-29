@@ -579,7 +579,11 @@ export function StaffDirectoryView({
                             {entry.needsReview ? (
                               <span className="inline-flex items-center gap-1.5 font-medium text-warn-ink">
                                 <AlertTriangle className="h-[18px] w-[18px] shrink-0" />
-                                <span>تحقق (رقم مكرر)</span>
+                                <span>
+                                  {entry.status === 'تحقق_الرقم_مكرر'
+                                    ? 'تحقق (رقم مكرر)'
+                                    : entry.status}
+                                </span>
                               </span>
                             ) : (
                               <span className="inline-flex items-center gap-1.5 text-accent">

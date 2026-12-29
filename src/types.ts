@@ -1,5 +1,7 @@
 export type ActiveView =
   | 'compose'
+  | 'leaves'
+  | 'outgoingAction'
   | 'bookTemplates'
   | 'staff'
   | 'memory'
@@ -184,14 +186,22 @@ export interface PublicUser {
   id: string;
   username: string;
   role: 'owner' | 'standard';
+  permissions?: string[];
+  disabled?: boolean;
   createdAt: string;
 }
 
 export interface AuthStatus {
   lockEnabled: boolean;
   hasOwner: boolean;
+  ownerSetupAvailable?: boolean;
   authenticated: boolean;
-  user: { id: string; username: string; role: 'owner' | 'standard' } | null;
+  user: {
+    id: string;
+    username: string;
+    role: 'owner' | 'standard';
+    permissions?: string[];
+  } | null;
   allowedSyncEmails: string[];
   limits: {
     minUsernameLen: number;
@@ -264,11 +274,15 @@ export interface DynamicBookTemplate {
   fields: TemplateField[];
   isActive: boolean;
   isFavorite: boolean;
+  favoritedBy?: string[];
   isSample?: boolean;
   createdAt: string;
   updatedAt: string;
   lastUsedAt?: string;
   createdBy?: string;
+  ownerId?: string;
+  visibility?: 'private' | 'shared';
+  sharedWith?: string[];
 }
 
 export interface CurrencyFieldValue {
@@ -314,6 +328,9 @@ export interface GeneratedLetterRecord {
   finalText: string;
   values: Record<string, TemplateFieldValue>;
   createdBy?: string;
+  ownerId?: string;
+  visibility?: 'private' | 'shared';
+  sharedWith?: string[];
 }
 
 export const DISPATCH_DELEGATE_ROLES = [
@@ -340,5 +357,8 @@ export interface VehicleRecord {
   createdAt: string;
   updatedAt: string;
   createdBy?: string;
+  ownerId?: string;
+  visibility?: 'private' | 'shared';
+  sharedWith?: string[];
 }
 

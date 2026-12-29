@@ -12,8 +12,8 @@ export const AI_MODELS = {
 } as const;
 
 export const GENERATION_MODEL_CHAIN = [
-  AI_MODELS.fast,
   AI_MODELS.primary,
+  AI_MODELS.fast,
   AI_MODELS.fallback,
 ] as const;
 
@@ -43,12 +43,25 @@ export const BODY_LIMITS = {
   upload: '25mb',
 } as const;
 
+const MIN_OWNER_PASSWORD_LEN = 12;
+
 export const AUTH_LIMITS = {
   minUsernameLen: 2,
-  minOwnerPinLen: 4,
-  minOwnerInitialPasswordLen: 12,
+  minOwnerPinLen: MIN_OWNER_PASSWORD_LEN,
+  minOwnerInitialPasswordLen: MIN_OWNER_PASSWORD_LEN,
   minStandardPasswordLen: 8,
   sessionTtlMs: 12 * 60 * 60 * 1000, // 12 hours
+} as const;
+
+export const RATE_LIMITS = {
+  login: {
+    windowMs: 15 * 60 * 1000, // 15 minutes
+    limit: 10,
+  },
+  generate: {
+    windowMs: 60 * 1000, // 1 minute
+    limit: 10,
+  },
 } as const;
 
 /**

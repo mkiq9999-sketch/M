@@ -777,7 +777,7 @@ export function resolveBaghdadDates(
   void rawWestern;
 
   // 15) Dispatch / Official Trip (إيفاد) inclusive duration & return-date calculation
-  const dispatch = resolveDispatchDuration(text, expressions);
+  const dispatch = resolveDispatchDuration(text, expressions, now);
 
   const hasAmbiguity = expressions.some((e) => e.ambiguous);
   const hasConflict =
@@ -852,7 +852,9 @@ function extractDispatchDurationDays(normalizedText: string): number | null {
 export function resolveDispatchDuration(
   normalizedText: string,
   expressions: ResolvedDateExpression[],
+  now?: BaghdadNow,
 ): DispatchCalculation | null {
+  const currentNow = now || getBaghdadNow();
   const isDispatch = /(?:ايفاد|موفد|موفدين|سفر\s+رسمي)/.test(normalizedText);
   if (!isDispatch) return null;
 
@@ -910,23 +912,9 @@ export function resolveDispatchDuration(
 
   if (durationDays === null) return null;
 
-  if (concreteDates.length === 0) {
-    return {
-      isDispatch: true,
-      durationDays,
-      durationPhrase: formatDurationArabic(durationDays),
-      sameDayReturn: durationDays === 1,
-      requiredWording:
-        durationDays === 1
-          ? 'لمدة يوم واحد، والعودة في اليوم نفسه'
-          : `لمدة ${formatDurationArabic(durationDays)} والعودة بتاريخ (يُحدد بعد معرفة تاريخ الذهاب)`,
-      missingDeparture: true,
-    };
-  }
-
-  // Pick departure date: prefer the earliest explicit/relative non-ambiguous date
-  const dep = concreteDates[0];
-  const calc = calculateInclusiveReturnDate(dep.isoDate!, durationDays);
+  // Pick departure date: prefer the earliest explicit/relative non-ambiguous date, or default to today's date in Baghdad
+  const depIso = concreteDates.length > 0 ? concreteDates[0].isoDate! : currentNow.isoDate;
+  const calc = calculateInclusiveReturnDate(depIso, durationDays);
 
   return {
     isDispatch: true,
@@ -938,6 +926,7 @@ export function resolveDispatchDuration(
     verifiedInclusiveDays: calc.verifiedInclusiveDays,
     verificationPassed: calc.verificationPassed,
     requiredWording: calc.requiredWording,
+    missingDeparture: false,
   };
 }
 

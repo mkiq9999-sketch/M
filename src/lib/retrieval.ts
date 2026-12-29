@@ -241,7 +241,7 @@ export function parseStaffList(rawNames: string): StaffEntry[] {
   const entries: StaffEntry[] = [];
   lines.forEach((raw, idx) => {
     const line = raw.trim();
-    if (!line) return;
+    if (!line || line.startsWith('#')) return;
     const pipeParts = line.split('|').map((p) => p.trim());
     const parts =
       pipeParts.length >= 2
@@ -250,8 +250,7 @@ export function parseStaffList(rawNames: string): StaffEntry[] {
     const name = parts[0] ?? line;
     const employeeId = parts[1] ?? '';
     const status = parts.slice(2).join(' | ') || (employeeId ? 'مؤكد' : 'غير محدد');
-    const needsReview =
-      status.includes('تحقق_الرقم_مكرر') || status.includes('مكرر');
+    const needsReview = status !== 'مؤكد';
     entries.push({
       lineIndex: idx,
       name,

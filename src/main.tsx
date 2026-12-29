@@ -1,7 +1,10 @@
 import { createRoot } from 'react-dom/client';
 import App from './App.tsx';
 import { ErrorBoundary } from './components/ErrorBoundary.tsx';
+import { migrateLegacyStorageKeys } from './lib/storageMigration.ts';
 import './index.css';
+
+migrateLegacyStorageKeys();
 
 createRoot(document.getElementById('root')!).render(
   <ErrorBoundary>

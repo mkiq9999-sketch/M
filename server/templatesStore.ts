@@ -1,57 +1,55 @@
 import crypto from 'crypto';
-import fs from 'fs';
-import path from 'path';
 import type {
   DynamicBookTemplate,
   GeneratedLetterRecord,
   TemplateField,
 } from '../src/types.ts';
 import { BOOK_TEMPLATE_DEFAULT_CATEGORIES } from '../src/types.ts';
-
-const DEFAULT_DATA_DIR = path.resolve(process.cwd(), 'data');
-
-function resolveSafeDataPath(envValue: string | undefined, fallbackFile: string): string {
-  if (!envValue || !envValue.trim()) {
-    return path.join(DEFAULT_DATA_DIR, fallbackFile);
-  }
-  const candidate = path.resolve(envValue.trim());
-  const cwd = path.resolve(process.cwd());
-  if (candidate.startsWith(cwd + path.sep)) {
-    return candidate;
-  }
-  return path.join(DEFAULT_DATA_DIR, fallbackFile);
-}
-
-const TEMPLATES_FILE = resolveSafeDataPath(
-  process.env.BOOK_TEMPLATES_STORE_PATH,
-  'book-templates.json',
-);
-const GENERATED_LETTERS_FILE = resolveSafeDataPath(
-  process.env.GENERATED_LETTERS_STORE_PATH,
-  'generated-letters.json',
-);
+import { getDb, withTransaction } from './db.ts';
+import { LEGACY_OWNER_SENTINEL, resolveEffectiveOwnerId } from './permissions.ts';
 
 interface TemplatesStoreData {
   categories: string[];
   templates: DynamicBookTemplate[];
   seededDefaults?: string[];
+  schemaVersion?: number;
 }
 
-function ensureDir(filePath: string): void {
-  const dir = path.dirname(filePath);
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  }
+interface TemplatesMeta {
+  categories: string[];
+  seededDefaults: string[];
+  schemaVersion: number;
 }
 
-function atomicWriteJson(filePath: string, data: unknown): void {
-  ensureDir(filePath);
-  const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}`;
-  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), {
-    encoding: 'utf-8',
-    mode: 0o600,
-  });
-  fs.renameSync(tmpPath, filePath);
+function withPrivateDefaults<T extends DynamicBookTemplate>(tpl: T): T {
+  const ownerId = resolveEffectiveOwnerId(tpl);
+  return {
+    ...tpl,
+    ownerId,
+    createdBy: tpl.createdBy || ownerId,
+    visibility: tpl.visibility === 'shared' ? 'shared' : 'private',
+    sharedWith: Array.isArray(tpl.sharedWith)
+      ? tpl.sharedWith.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+      : [],
+    favoritedBy: Array.isArray(tpl.favoritedBy)
+      ? tpl.favoritedBy.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+      : tpl.isFavorite && ownerId !== LEGACY_OWNER_SENTINEL
+        ? [ownerId]
+        : [],
+  };
+}
+
+function withPrivateLetterDefaults<T extends GeneratedLetterRecord>(rec: T): T {
+  const ownerId = resolveEffectiveOwnerId(rec);
+  return {
+    ...rec,
+    ownerId,
+    createdBy: rec.createdBy || ownerId,
+    visibility: rec.visibility === 'shared' ? 'shared' : 'private',
+    sharedWith: Array.isArray(rec.sharedWith)
+      ? rec.sharedWith.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+      : [],
+  };
 }
 
 function buildMobasharaTemplate(now: string): DynamicBookTemplate {
@@ -112,6 +110,10 @@ function buildMobasharaTemplate(now: string): DynamicBookTemplate {
     isActive: true,
     isFavorite: true,
     isSample: false,
+    ownerId: LEGACY_OWNER_SENTINEL,
+    createdBy: LEGACY_OWNER_SENTINEL,
+    visibility: 'private',
+    sharedWith: [],
     createdAt: now,
     updatedAt: now,
   };
@@ -175,16 +177,15 @@ function buildInfikakTemplate(now: string): DynamicBookTemplate {
     isActive: true,
     isFavorite: true,
     isSample: false,
+    ownerId: LEGACY_OWNER_SENTINEL,
+    createdBy: LEGACY_OWNER_SENTINEL,
+    visibility: 'private',
+    sharedWith: [],
     createdAt: now,
     updatedAt: now,
   };
 }
 
-/**
- * Seeded experimental templates clearly marked as non-approved demos so the user
- * can test every dynamic engine capability before adding their own official texts,
- * alongside the official المباشرة and الانفكاك templates.
- */
 function buildInitialDemoTemplates(): DynamicBookTemplate[] {
   const now = new Date().toISOString();
   return [
@@ -278,6 +279,10 @@ function buildInitialDemoTemplates(): DynamicBookTemplate[] {
       isActive: true,
       isFavorite: true,
       isSample: true,
+      ownerId: LEGACY_OWNER_SENTINEL,
+      createdBy: LEGACY_OWNER_SENTINEL,
+      visibility: 'private',
+      sharedWith: [],
       createdAt: now,
       updatedAt: now,
     },
@@ -334,42 +339,94 @@ function buildInitialDemoTemplates(): DynamicBookTemplate[] {
       isActive: true,
       isFavorite: false,
       isSample: true,
+      ownerId: LEGACY_OWNER_SENTINEL,
+      createdBy: LEGACY_OWNER_SENTINEL,
+      visibility: 'private',
+      sharedWith: [],
       createdAt: now,
       updatedAt: now,
     },
   ];
 }
 
+function readMeta(): TemplatesMeta | null {
+  const db = getDb();
+  const row = db
+    .prepare(`SELECT value FROM meta WHERE key = 'templates_meta'`)
+    .get() as { value?: string } | undefined;
+  if (!row?.value) return null;
+  try {
+    const parsed = JSON.parse(row.value) as Partial<TemplatesMeta>;
+    return {
+      categories: Array.isArray(parsed.categories)
+        ? parsed.categories.filter((c): c is string => typeof c === 'string' && c.trim().length > 0)
+        : [],
+      seededDefaults: Array.isArray(parsed.seededDefaults)
+        ? parsed.seededDefaults.filter((s): s is string => typeof s === 'string')
+        : [],
+      schemaVersion: typeof parsed.schemaVersion === 'number' ? parsed.schemaVersion : 2,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeMeta(meta: TemplatesMeta): void {
+  const db = getDb();
+  db.prepare(
+    `INSERT OR REPLACE INTO meta (key, value, updated_at)
+     VALUES ('templates_meta', ?, ?)`,
+  ).run(JSON.stringify(meta), new Date().toISOString());
+}
+
 export function loadTemplatesStore(): TemplatesStoreData {
   try {
-    if (!fs.existsSync(TEMPLATES_FILE)) {
+    const db = getDb();
+    let meta = readMeta();
+    const rows = db
+      .prepare(`SELECT data_json FROM book_templates ORDER BY sort_order ASC`)
+      .all() as unknown as Array<{ data_json: string }>;
+
+    if (rows.length === 0 && !meta) {
+      const initialTemplates = buildInitialDemoTemplates();
       const initial: TemplatesStoreData = {
         categories: [...BOOK_TEMPLATE_DEFAULT_CATEGORIES],
-        templates: buildInitialDemoTemplates(),
-        seededDefaults: ['TPL_DIRECT_MOBASHARA_01'],
+        templates: initialTemplates,
+        seededDefaults: ['TPL_DIRECT_MOBASHARA_01', 'TPL_DIRECT_INFIKAK_01'],
+        schemaVersion: 2,
       };
-      atomicWriteJson(TEMPLATES_FILE, initial);
+      saveTemplatesStore(initial);
       return initial;
     }
-    const raw = fs.readFileSync(TEMPLATES_FILE, 'utf-8');
-    const parsed = JSON.parse(raw) as Partial<TemplatesStoreData>;
-    const categories = Array.isArray(parsed.categories)
-      ? Array.from(
-          new Set([
-            ...BOOK_TEMPLATE_DEFAULT_CATEGORIES,
-            ...parsed.categories.filter((c): c is string => typeof c === 'string' && c.trim().length > 0),
-          ]),
-        )
-      : [...BOOK_TEMPLATE_DEFAULT_CATEGORIES];
-    let templates = Array.isArray(parsed.templates) ? parsed.templates : [];
-    const seededDefaults = Array.isArray(parsed.seededDefaults) ? parsed.seededDefaults.slice() : [];
+
+    const rawTemplates: DynamicBookTemplate[] = [];
+    for (const r of rows) {
+      try {
+        rawTemplates.push(JSON.parse(r.data_json) as DynamicBookTemplate);
+      } catch {
+        // Skip malformed row safely
+      }
+    }
+
+    const categories = Array.from(
+      new Set([...BOOK_TEMPLATE_DEFAULT_CATEGORIES, ...(meta?.categories ?? [])]),
+    );
+    const seededDefaults = (meta?.seededDefaults ?? []).slice();
+
+    let needsWrite = !meta || meta.schemaVersion !== 2;
+    let templates = rawTemplates.map((t) => {
+      if (!t.ownerId || !t.visibility || !Array.isArray(t.sharedWith)) {
+        needsWrite = true;
+      }
+      return withPrivateDefaults(t);
+    });
 
     if (!seededDefaults.includes('TPL_DIRECT_MOBASHARA_01')) {
       if (!templates.some((t) => t.id === 'TPL_DIRECT_MOBASHARA_01')) {
         templates = [buildMobasharaTemplate(new Date().toISOString()), ...templates];
       }
       seededDefaults.push('TPL_DIRECT_MOBASHARA_01');
-      atomicWriteJson(TEMPLATES_FILE, { categories, templates, seededDefaults });
+      needsWrite = true;
     }
 
     if (!seededDefaults.includes('TPL_DIRECT_INFIKAK_01')) {
@@ -377,52 +434,168 @@ export function loadTemplatesStore(): TemplatesStoreData {
         templates = [buildInfikakTemplate(new Date().toISOString()), ...templates];
       }
       seededDefaults.push('TPL_DIRECT_INFIKAK_01');
-      atomicWriteJson(TEMPLATES_FILE, { categories, templates, seededDefaults });
+      needsWrite = true;
     }
 
-    return { categories, templates, seededDefaults };
+    if (needsWrite) {
+      saveTemplatesStore({
+        categories,
+        templates,
+        seededDefaults,
+        schemaVersion: 2,
+      });
+    }
+
+    return { categories, templates, seededDefaults, schemaVersion: 2 };
   } catch (err) {
-    console.error('[templatesStore] Failed to load templates:', err instanceof Error ? err.message : String(err));
+    console.error(
+      '[templatesStore] Failed to load templates:',
+      err instanceof Error ? err.message : String(err),
+    );
     return {
       categories: [...BOOK_TEMPLATE_DEFAULT_CATEGORIES],
       templates: [],
       seededDefaults: [],
+      schemaVersion: 2,
     };
   }
 }
 
 export function saveTemplatesStore(data: TemplatesStoreData): void {
-  const existing = loadTemplatesStore();
+  const normalizedTemplates = data.templates.map(withPrivateDefaults);
+  const existingMeta = readMeta();
   const mergedCategories = Array.from(
     new Set([
       ...BOOK_TEMPLATE_DEFAULT_CATEGORIES,
       ...data.categories.map((c) => c.trim()).filter(Boolean),
-      ...data.templates.map((t) => t.category.trim()).filter(Boolean),
+      ...normalizedTemplates.map((t) => t.category.trim()).filter(Boolean),
     ]),
   );
-  atomicWriteJson(TEMPLATES_FILE, {
-    categories: mergedCategories,
-    templates: data.templates,
-    seededDefaults: data.seededDefaults ?? existing.seededDefaults ?? ['TPL_DIRECT_MOBASHARA_01'],
+  const seededDefaults = data.seededDefaults ?? existingMeta?.seededDefaults ?? [
+    'TPL_DIRECT_MOBASHARA_01',
+    'TPL_DIRECT_INFIKAK_01',
+  ];
+
+  withTransaction((db) => {
+    db.exec('DELETE FROM book_templates;');
+    const insert = db.prepare(
+      `INSERT INTO book_templates
+         (id, sort_order, data_json, owner_id, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    );
+    normalizedTemplates.forEach((t, idx) => {
+      insert.run(
+        t.id,
+        idx,
+        JSON.stringify(t),
+        resolveEffectiveOwnerId(t),
+        t.createdAt || new Date().toISOString(),
+        t.updatedAt || new Date().toISOString(),
+      );
+    });
+    db.prepare(
+      `INSERT OR REPLACE INTO meta (key, value, updated_at)
+       VALUES ('templates_meta', ?, ?)`,
+    ).run(
+      JSON.stringify({
+        categories: mergedCategories,
+        seededDefaults,
+        schemaVersion: 2,
+      }),
+      new Date().toISOString(),
+    );
   });
 }
 
 export function loadGeneratedLetters(): GeneratedLetterRecord[] {
   try {
-    if (!fs.existsSync(GENERATED_LETTERS_FILE)) {
-      return [];
+    const db = getDb();
+    const rows = db
+      .prepare(`SELECT data_json FROM generated_letters ORDER BY sort_order ASC`)
+      .all() as unknown as Array<{ data_json: string }>;
+
+    const records: GeneratedLetterRecord[] = [];
+    for (const r of rows) {
+      try {
+        records.push(withPrivateLetterDefaults(JSON.parse(r.data_json) as GeneratedLetterRecord));
+      } catch {
+        // Skip malformed row safely
+      }
     }
-    const raw = fs.readFileSync(GENERATED_LETTERS_FILE, 'utf-8');
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as GeneratedLetterRecord[]) : [];
+    return records;
   } catch (err) {
-    console.error('[templatesStore] Failed to load generated letters:', err instanceof Error ? err.message : String(err));
+    console.error(
+      '[templatesStore] Failed to load generated letters:',
+      err instanceof Error ? err.message : String(err),
+    );
     return [];
   }
 }
 
 export function saveGeneratedLetters(records: GeneratedLetterRecord[]): void {
-  atomicWriteJson(GENERATED_LETTERS_FILE, records.slice(0, 500));
+  const normalized = records.slice(0, 500).map(withPrivateLetterDefaults);
+  withTransaction((db) => {
+    db.exec('DELETE FROM generated_letters;');
+    const insert = db.prepare(
+      `INSERT INTO generated_letters
+         (id, sort_order, data_json, owner_id, created_at)
+       VALUES (?, ?, ?, ?, ?)`,
+    );
+    normalized.forEach((rec, idx) => {
+      insert.run(
+        rec.id,
+        idx,
+        JSON.stringify(rec),
+        resolveEffectiveOwnerId(rec),
+        rec.createdAt || new Date().toISOString(),
+      );
+    });
+  });
+}
+
+export function claimLegacyTemplatesAndLetters(ownerId: string): {
+  claimedTemplates: number;
+  claimedLetters: number;
+} {
+  let claimedTemplates = 0;
+  let claimedLetters = 0;
+
+  const store = loadTemplatesStore();
+  const nextTemplates = store.templates.map((t) => {
+    if (resolveEffectiveOwnerId(t) === LEGACY_OWNER_SENTINEL) {
+      claimedTemplates++;
+      return { ...t, ownerId, createdBy: ownerId };
+    }
+    return t;
+  });
+  if (claimedTemplates > 0) {
+    saveTemplatesStore({ ...store, templates: nextTemplates });
+  }
+
+  const letters = loadGeneratedLetters();
+  const nextLetters = letters.map((l) => {
+    if (resolveEffectiveOwnerId(l) === LEGACY_OWNER_SENTINEL) {
+      claimedLetters++;
+      return { ...l, ownerId, createdBy: ownerId };
+    }
+    return l;
+  });
+  if (claimedLetters > 0) {
+    saveGeneratedLetters(nextLetters);
+  }
+
+  return { claimedTemplates, claimedLetters };
+}
+
+export function formatTemplateForUser(
+  tpl: DynamicBookTemplate,
+  userId: string,
+): DynamicBookTemplate {
+  const favs = Array.isArray(tpl.favoritedBy) ? tpl.favoritedBy : [];
+  return {
+    ...tpl,
+    isFavorite: favs.includes(userId),
+  };
 }
 
 const VALID_FIELD_TYPES = new Set([

@@ -83,12 +83,22 @@ export function findRegisteredVehicleByPlate(
 export function searchRegisteredVehiclesByPlate(
   plateInput: string,
   vehicles: VehicleRecord[],
-  limit = 6,
+  limit = 50,
 ): VehicleRecord[] {
-  const target = normalizePlateToken(plateInput);
-  if (!target) return [];
+  const raw = String(plateInput || '').trim();
+  const targetPlate = normalizePlateToken(raw);
+  const targetText = normAr(raw);
+  if (!targetPlate && !targetText) {
+    return vehicles.slice(0, limit);
+  }
   return vehicles
-    .filter((v) => normalizePlateToken(v.plateNumber).includes(target))
+    .filter((v) => {
+      const plateHit =
+        Boolean(targetPlate) && normalizePlateToken(v.plateNumber).includes(targetPlate);
+      const typeHit =
+        Boolean(targetText) && normAr(v.vehicleType).includes(targetText);
+      return plateHit || typeHit;
+    })
     .slice(0, limit);
 }
 
@@ -140,6 +150,42 @@ export function formatGovernoratePhrase(rawGov: string): string {
   return clean ? `محافظة ${clean}` : '';
 }
 
+function stripGovernoratePrefix(rawGov: string): string {
+  const trimmed = rawGov.trim();
+  if (!trimmed) return '';
+  if (/^قضاء\s+/u.test(trimmed)) return trimmed;
+  return trimmed.replace(/^محافظة\s+/u, '').trim();
+}
+
+export function dedupeGovernorates(items: string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of items) {
+    const trimmed = String(item || '').trim();
+    if (!trimmed) continue;
+    const key = normAr(stripGovernoratePrefix(trimmed));
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+/**
+ * Formats one or more dispatch destinations for the official letter body:
+ * - 1 destination  -> "محافظة بابل" / "قضاء عين التمر"
+ * - 2+ destinations -> "المحافظات (بابل وواسط والنجف)"
+ */
+export function formatGovernoratesPhrase(governorates: string[]): string {
+  const unique = dedupeGovernorates(governorates);
+  if (unique.length === 0) return '';
+  if (unique.length === 1) return formatGovernoratePhrase(unique[0]);
+  const cleanNames = unique.map((g) => stripGovernoratePrefix(g)).filter(Boolean);
+  if (cleanNames.length === 0) return '';
+  if (cleanNames.length === 1) return formatGovernoratePhrase(unique[0]);
+  return `المحافظات (${cleanNames.join(' و')})`;
+}
+
 export interface DispatchPreviewCalculation {
   departure: {
     dateFormatted: string;
@@ -181,6 +227,7 @@ export function computeDispatchDatesPreview(
 
 export interface BuildDispatchLetterInput {
   governorate: string;
+  governorates?: string[];
   dispatchDateIso: string;
   durationInput: string;
   purpose: string;
@@ -204,7 +251,13 @@ export function buildOfficialDispatchLetter(
   const errors: string[] = [];
   const warnings: string[] = [];
 
-  const govPhrase = formatGovernoratePhrase(input.governorate);
+  const effectiveGovList =
+    Array.isArray(input.governorates) && input.governorates.length > 0
+      ? dedupeGovernorates(input.governorates)
+      : input.governorate.trim()
+        ? [input.governorate.trim()]
+        : [];
+  const govPhrase = formatGovernoratesPhrase(effectiveGovList);
   if (!govPhrase) {
     errors.push('اختر أو اكتب اسم المحافظة أولاً.');
   }
@@ -286,6 +339,7 @@ export function buildOfficialDispatchLetter(
   // Proofread free-text purpose while keeping protected destination/vehicle tokens untouched
   const protectedTokens: string[] = [
     govPhrase,
+    ...effectiveGovList.map((g) => stripGovernoratePrefix(g)),
     dateCalc.departure.weekdayName,
     dateCalc.departure.dateFormatted,
     dateCalc.returnDate.weekdayName,
@@ -302,42 +356,64 @@ export function buildOfficialDispatchLetter(
     true,
   );
 
-  const headerSubjectPhrase =
-    resolvedDelegates.length === 1
-      ? 'بإيفاد المنتسب المدرج اسمه أدناه'
-      : 'بإيفاد السادة المدرجة أسماؤهم أدناه';
+  let assembledLetter = '';
 
-  const introLine = `يرجى التفضل بالموافقة والإيعاز إلى قسم الشؤون الإدارية الموقر على إصدار أمر إداري ${headerSubjectPhrase} إلى ${govPhrase}، لغرض ${proofreadPurpose}، وذلك في يوم (${dateCalc.departure.weekdayName}) الموافق (${dateCalc.departure.dateFormatted}) ${dateCalc.requiredWording}:`;
-
-  const delegateLines = resolvedDelegates.map((item, idx) => {
+  if (resolvedDelegates.length === 1) {
+    const item = resolvedDelegates[0];
     const idSegment =
       item.entry.needsReview || !item.entry.employeeId
         ? 'يرجى مراجعة الرقم الوظيفي'
         : `الرقم الوظيفي (${item.entry.employeeId})`;
-    const core = `${item.role} (${item.entry.name} / ${idSegment})`;
-    const lineBody =
-      item.role === 'السائق'
-        ? `${core}، بصحبة العجلة المرقمة (${cleanPlate}) نوع (${cleanType}).`
-        : `${core}.`;
-    return `${idx + 1}- ${lineBody}`;
-  });
+    // Inline body format: اللقب (الاسم / الرقم الوظيفي (12345))
+    const inlineDelegate = `${item.role} (${item.entry.name} / ${idSegment})`;
+    const vehicleClause =
+      cleanPlate && cleanType
+        ? `، بصحبة العجلة المرقمة (${cleanPlate}) نوع (${cleanType})`
+        : '';
+    if (item.role === 'السائق' && vehicleClause) {
+      assembledLetter = `يرجى التفضل بالموافقة والإيعاز إلى قسم الشؤون الإدارية الموقر على إصدار أمر إداري بإيفاد ${inlineDelegate}، بصحبة العجلة المرقمة (${cleanPlate}) نوع (${cleanType})، إلى ${govPhrase}، لغرض ${proofreadPurpose}، وذلك في يوم (${dateCalc.departure.weekdayName}) الموافق (${dateCalc.departure.dateFormatted}) ${dateCalc.requiredWording}.`;
+    } else {
+      assembledLetter = `يرجى التفضل بالموافقة والإيعاز إلى قسم الشؤون الإدارية الموقر على إصدار أمر إداري بإيفاد ${inlineDelegate} إلى ${govPhrase}، لغرض ${proofreadPurpose}، وذلك في يوم (${dateCalc.departure.weekdayName}) الموافق (${dateCalc.departure.dateFormatted}) ${dateCalc.requiredWording}${vehicleClause}.`;
+    }
+  } else {
+    const introLine = `يرجى التفضل بالموافقة والإيعاز إلى قسم الشؤون الإدارية الموقر على إصدار أمر إداري بإيفاد السادة المدرجة أسماؤهم أدناه إلى ${govPhrase}، لغرض ${proofreadPurpose}، وذلك في يوم (${dateCalc.departure.weekdayName}) الموافق (${dateCalc.departure.dateFormatted}) ${dateCalc.requiredWording}:`;
 
-  const extraVehicleLine =
-    !hasDriver && cleanPlate && cleanType
-      ? [`بصحبة العجلة المرقمة (${cleanPlate}) نوع (${cleanType}).`]
-      : [];
+    const delegateLines = resolvedDelegates.map((item, idx) => {
+      const idSegment =
+        item.entry.needsReview || !item.entry.employeeId
+          ? 'يرجى مراجعة الرقم الوظيفي'
+          : `الرقم الوظيفي (${item.entry.employeeId})`;
+      // Numbered list format: الاسم / الرقم الوظيفي (12345) — parentheses around ID only
+      const core = `${item.role} ${item.entry.name} / ${idSegment}`;
+      const lineBody =
+        item.role === 'السائق'
+          ? `${core}، بصحبة العجلة المرقمة (${cleanPlate}) نوع (${cleanType}).`
+          : `${core}.`;
+      return `${idx + 1}- ${lineBody}`;
+    });
 
-  const assembledLetter = [introLine, '', ...delegateLines, ...extraVehicleLine].join('\n');
+    const extraVehicleLine =
+      !hasDriver && cleanPlate && cleanType
+        ? [`بصحبة العجلة المرقمة (${cleanPlate}) نوع (${cleanType}).`]
+        : [];
+
+    assembledLetter = [introLine, '', ...delegateLines, ...extraVehicleLine].join('\n');
+  }
+
   const proofreadFinal = proofreadGeneratedLetter(
     assembledLetter,
     protectedTokens,
     false,
   );
 
+  const allWarnings = Array.from(
+    new Set([...warnings, ...proofreadFinal.warnings]),
+  );
+
   return {
     valid: true,
     errors: [],
-    warnings,
+    warnings: allWarnings,
     letterText: proofreadFinal.text,
     dateCalculation: dateCalc,
   };

@@ -8,7 +8,8 @@ interface LockScreenProps {
 }
 
 export function LockScreen({ authStatus, onAuthenticated }: LockScreenProps) {
-  const isSetup = !authStatus.hasOwner;
+  const needsOwnerEnv = !authStatus.hasOwner && !authStatus.ownerSetupAvailable;
+  const isSetup = !authStatus.hasOwner && Boolean(authStatus.ownerSetupAvailable);
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [ownerEmail, setOwnerEmail] = useState('');
@@ -17,6 +18,7 @@ export function LockScreen({ authStatus, onAuthenticated }: LockScreenProps) {
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
+    if (needsOwnerEnv) return;
     setError('');
     setSubmitting(true);
     try {
@@ -52,15 +54,21 @@ export function LockScreen({ authStatus, onAuthenticated }: LockScreenProps) {
       <div className="card-surface w-full max-w-md p-7 sm:p-8">
         <div className="mb-6 flex flex-col items-center text-center">
           <span className="logo-badge-3d mb-4 flex h-14 w-14 items-center justify-center rounded-2xl">
-            {isSetup ? <ShieldCheck className="h-7 w-7" /> : <Lock className="h-7 w-7" />}
+            {isSetup || needsOwnerEnv ? <ShieldCheck className="h-7 w-7" /> : <Lock className="h-7 w-7" />}
           </span>
           <h1 className="text-[22px] font-bold text-ink">
-            {isSetup ? 'إعداد حساب المالك' : 'التطبيق مقفل'}
+            {needsOwnerEnv
+              ? 'يلزم إعداد متغير البيئة'
+              : isSetup
+                ? 'إعداد حساب المالك'
+                : 'التطبيق مقفل'}
           </h1>
           <p className="mt-1.5 text-[14px] text-ink-muted">
-            {isSetup
-              ? `أنشئ حساب المالك الأولي (كلمة مرور لا تقل عن ${authStatus.limits.minOwnerInitialPasswordLen} حرفاً).`
-              : 'أدخل اسم المستخدم وكلمة المرور أو الرمز للمتابعة.'}
+            {needsOwnerEnv
+              ? 'لم يتم ضبط حساب المالك بعد. يرجى تعيين متغير البيئة OWNER_INITIAL_PASSWORD (12 حرفاً على الأقل) على الخادم ثم إعادة تشغيل التطبيق.'
+              : isSetup
+                ? `أنشئ حساب المالك الأولي (كلمة مرور لا تقل عن ${authStatus.limits.minOwnerInitialPasswordLen} حرفاً).`
+                : 'أدخل اسم المستخدم وكلمة المرور أو الرمز للمتابعة.'}
           </p>
         </div>
 
@@ -73,6 +81,7 @@ export function LockScreen({ authStatus, onAuthenticated }: LockScreenProps) {
           </div>
         )}
 
+        {!needsOwnerEnv && (
         <form onSubmit={handleSubmit} className="space-y-4">
           <div>
             <label htmlFor="auth-username" className="mb-1.5 block text-[14px] font-semibold text-ink">
@@ -136,6 +145,7 @@ export function LockScreen({ authStatus, onAuthenticated }: LockScreenProps) {
             <span>{isSetup ? 'حفظ والدخول' : 'دخول'}</span>
           </button>
         </form>
+        )}
       </div>
     </div>
   );

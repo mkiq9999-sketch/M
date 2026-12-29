@@ -22,12 +22,18 @@ import {
   Eye,
   ExternalLink,
   ChevronDown,
+  ChevronUp,
+  GripVertical,
+  CalendarOff,
+  FileSearch,
+  FileCheck2,
 } from 'lucide-react';
 import { copyToClipboard } from '../lib/letterParser';
 import {
   DISPATCH_DELEGATE_ROLES,
   type DispatchDelegateItem,
   type DispatchDelegateRole,
+  type HistoryRecord,
   type ProcessingMode,
   type QuickActionId,
   type StaffSelectionValue,
@@ -48,15 +54,24 @@ import {
 import {
   buildOfficialDispatchLetter,
   computeDispatchDatesPreview,
+  dedupeGovernorates,
   DISPATCH_DURATION_OPTIONS,
   findRegisteredVehicleByPlate,
-  formatGovernoratePhrase,
+  formatGovernoratesPhrase,
+  normalizePlateToken,
   parseNaturalDispatchText,
+  parsePositiveDurationDays,
   searchDispatchDestinations,
   searchRegisteredVehiclesByPlate,
 } from '../lib/dispatchBuilder';
+import { normAr } from '../lib/retrieval';
+import { DEFAULT_VEHICLES } from '../data/defaultVehicles';
 import { StaffSearchInput } from './StaffSearchInput';
 import { ClearDatePicker } from './ClearDatePicker';
+import { LeavesView } from './LeavesView';
+import { OutgoingActionView } from './OutgoingActionView';
+import { EndorsementsView } from './EndorsementsView';
+import { ElectronicBookButton } from './ElectronicBookButton';
 import { proofreadGeneratedLetter } from '../lib/arabicProofreader';
 
 interface ThreeRectanglesWorkspaceProps {
@@ -65,10 +80,13 @@ interface ThreeRectanglesWorkspaceProps {
   summaryText: string;
   loading: boolean;
   error: string;
+  assistantWarnings?: string[];
   processingMode: ProcessingMode;
   rawNames?: string;
   clockOffsetMs?: number;
   vehicles?: VehicleRecord[];
+  authHeaders?: (withJson?: boolean) => Record<string, string>;
+  onRecordHistory?: (entry: Omit<HistoryRecord, 'id' | 'timestamp'>) => void;
   onOpenVehiclesManager?: () => void;
   onOriginalChange: (val: string) => void;
   onCorrectedChange: (val: string) => void;
@@ -88,7 +106,14 @@ type CopyTarget =
   | 'mobashara'
   | 'infikak'
   | 'dispatch';
-type WorkspaceTask = 'assistant' | 'daily_position' | 'mobashara' | 'dispatch';
+type WorkspaceTask =
+  | 'assistant'
+  | 'daily_position'
+  | 'leaves'
+  | 'mobashara'
+  | 'dispatch'
+  | 'outgoing_action'
+  | 'endorsements';
 
 const MAIN_TEXT_METRICS =
   'w-full px-6 pb-7 pt-4 sm:px-8 sm:pb-8 sm:pt-5 text-[20px] sm:text-[21.5px] leading-[1.9] font-normal tracking-normal break-words whitespace-pre-wrap';
@@ -110,10 +135,13 @@ export function ThreeRectanglesWorkspace({
   summaryText,
   loading,
   error,
+  assistantWarnings = [],
   processingMode,
   rawNames = '',
   clockOffsetMs = 0,
   vehicles = [],
+  authHeaders,
+  onRecordHistory,
   onOpenVehiclesManager,
   onOriginalChange,
   onCorrectedChange,
@@ -175,6 +203,7 @@ export function ThreeRectanglesWorkspace({
 
   // الإيفادات («الإيفادات») independent state inside workspace
   const [dispGovernorate, setDispGovernorate] = useState('');
+  const [dispGovernorates, setDispGovernorates] = useState<string[]>([]);
   const [govDropdownOpen, setGovDropdownOpen] = useState(false);
   const [govHighlightIdx, setGovHighlightIdx] = useState(0);
   const govBoxRef = useRef<HTMLDivElement | null>(null);
@@ -182,13 +211,21 @@ export function ThreeRectanglesWorkspace({
     () => getBaghdadNow(new Date(Date.now() + clockOffsetMs)).isoDate,
   );
   const [dispDurationInput, setDispDurationInput] = useState('1');
+  const [dispDurationMenuOpen, setDispDurationMenuOpen] = useState(false);
+  const dispDurationComboRef = useRef<HTMLDivElement | null>(null);
   const [dispPurpose, setDispPurpose] = useState('');
   const [dispDelegates, setDispDelegates] = useState<DispatchDelegateItem[]>(() => [
     makeDelegateRow('السيد'),
   ]);
+  const [draggedDelegateIdx, setDraggedDelegateIdx] = useState<number | null>(null);
+  const [dragOverDelegateIdx, setDragOverDelegateIdx] = useState<number | null>(null);
   const [dispVehiclePlate, setDispVehiclePlate] = useState('');
   const [dispVehicleType, setDispVehicleType] = useState('');
   const [plateFocused, setPlateFocused] = useState(false);
+  const [dispVehicleDropdownOpen, setDispVehicleDropdownOpen] = useState(false);
+  const [dispVehicleTypeDropdownOpen, setDispVehicleTypeDropdownOpen] = useState(false);
+  const vehicleComboRef = useRef<HTMLDivElement | null>(null);
+  const vehicleTypeComboRef = useRef<HTMLDivElement | null>(null);
   const [dispOutputText, setDispOutputText] = useState('');
   const [dispErrors, setDispErrors] = useState<string[]>([]);
   const [dispWarnings, setDispWarnings] = useState<string[]>([]);
@@ -204,7 +241,8 @@ export function ThreeRectanglesWorkspace({
     }
     const parsed = parseNaturalDispatchText(clean, staffEntries);
     if (parsed.governorate) {
-      setDispGovernorate(parsed.governorate);
+      setDispGovernorates([parsed.governorate]);
+      setDispGovernorate('');
     }
     if (parsed.durationInput) {
       setDispDurationInput(parsed.durationInput);
@@ -228,8 +266,12 @@ export function ThreeRectanglesWorkspace({
     setDispNaturalNotice(notices.join(' '));
     setDispErrors([]);
 
+    const nextGovs = parsed.governorate
+      ? [parsed.governorate]
+      : effectiveDispatchGovernorates;
     const res = buildOfficialDispatchLetter({
-      governorate: parsed.governorate || dispGovernorate,
+      governorate: nextGovs[0] || dispGovernorate,
+      governorates: nextGovs,
       dispatchDateIso: dispDateIso,
       durationInput: parsed.durationInput || dispDurationInput,
       purpose: parsed.purpose || dispPurpose,
@@ -245,8 +287,19 @@ export function ThreeRectanglesWorkspace({
 
   useEffect(() => {
     function handleDocMouseDown(e: MouseEvent) {
-      if (govBoxRef.current && !govBoxRef.current.contains(e.target as Node)) {
+      const target = e.target as Node;
+      if (govBoxRef.current && !govBoxRef.current.contains(target)) {
         setGovDropdownOpen(false);
+      }
+      if (dispDurationComboRef.current && !dispDurationComboRef.current.contains(target)) {
+        setDispDurationMenuOpen(false);
+      }
+      if (vehicleComboRef.current && !vehicleComboRef.current.contains(target)) {
+        setDispVehicleDropdownOpen(false);
+        setPlateFocused(false);
+      }
+      if (vehicleTypeComboRef.current && !vehicleTypeComboRef.current.contains(target)) {
+        setDispVehicleTypeDropdownOpen(false);
       }
     }
     document.addEventListener('mousedown', handleDocMouseDown);
@@ -273,25 +326,57 @@ export function ThreeRectanglesWorkspace({
     [dispGovernorate],
   );
 
+  const dispDurationValidation = useMemo(
+    () => parsePositiveDurationDays(dispDurationInput),
+    [dispDurationInput],
+  );
+
   const dispDatePreview = useMemo(
     () => computeDispatchDatesPreview(dispDateIso, dispDurationInput),
     [dispDateIso, dispDurationInput],
   );
 
+  // Merge server-registered vehicles with the 22 official department vehicles so Dispatch always lists them
+  const availableVehicles = useMemo<VehicleRecord[]>(() => {
+    const seen = new Set<string>();
+    const out: VehicleRecord[] = [];
+    for (const v of vehicles) {
+      const key = normalizePlateToken(v.plateNumber);
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      out.push(v);
+    }
+    for (const v of DEFAULT_VEHICLES) {
+      const key = normalizePlateToken(v.plateNumber);
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      out.push(v);
+    }
+    return out;
+  }, [vehicles]);
+
   const matchedRegisteredVehicle = useMemo(
-    () => findRegisteredVehicleByPlate(dispVehiclePlate, vehicles),
-    [dispVehiclePlate, vehicles],
+    () => findRegisteredVehicleByPlate(dispVehiclePlate, availableVehicles),
+    [dispVehiclePlate, availableVehicles],
   );
 
   const plateSuggestions = useMemo(
-    () => searchRegisteredVehiclesByPlate(dispVehiclePlate, vehicles, 6),
-    [dispVehiclePlate, vehicles],
+    () => searchRegisteredVehiclesByPlate(dispVehiclePlate, availableVehicles, 50),
+    [dispVehiclePlate, availableVehicles],
   );
+
+  const effectiveDispatchGovernorates = useMemo<string[]>(() => {
+    if (dispGovernorates.length > 0) {
+      return dedupeGovernorates(dispGovernorates);
+    }
+    return dispGovernorate.trim() ? [dispGovernorate.trim()] : [];
+  }, [dispGovernorates, dispGovernorate]);
 
   const liveDispatchResult = useMemo(
     () =>
       buildOfficialDispatchLetter({
-        governorate: dispGovernorate,
+        governorate: effectiveDispatchGovernorates[0] || '',
+        governorates: effectiveDispatchGovernorates,
         dispatchDateIso: dispDateIso,
         durationInput: dispDurationInput,
         purpose: dispPurpose,
@@ -301,7 +386,7 @@ export function ThreeRectanglesWorkspace({
         staffEntries,
       }),
     [
-      dispGovernorate,
+      effectiveDispatchGovernorates,
       dispDateIso,
       dispDurationInput,
       dispPurpose,
@@ -422,7 +507,7 @@ export function ThreeRectanglesWorkspace({
         : '',
     );
     const rawMobasharaText = `إشارة إلى كتابكم ذي العدد (${cleanNum}) في (${letterDateFmt})، باشر السيد (${staffInline}) في مقر عمله بتاريخ (${resumptionDateFmt}) (${mobResumptionTime})، للتفضل بالعلم والاطلاع.`;
-    const proofreadMobashara = proofreadGeneratedLetter(
+    const proofreadMobasharaReport = proofreadGeneratedLetter(
       rawMobasharaText,
       [
         cleanNum,
@@ -435,9 +520,15 @@ export function ThreeRectanglesWorkspace({
         'ب.ظ',
       ],
       true,
-    ).text;
+    );
 
-    setMobOutputText(proofreadMobashara);
+    if (proofreadMobasharaReport.warnings.length > 0) {
+      setMobWarning((prev) =>
+        [prev, ...proofreadMobasharaReport.warnings].filter(Boolean).join(' • '),
+      );
+    }
+
+    setMobOutputText(proofreadMobasharaReport.text);
   }
 
   function handleClearMobashara() {
@@ -501,7 +592,7 @@ export function ThreeRectanglesWorkspace({
     );
 
     const rawInfikakText = `إشارة إلى كتابكم ذي العدد (${cleanNum}) في (${letterDateFmt})، انفك السيد (${staffInline}) من قسمنا بتاريخ (${infDateFmt}) (${infTime})، للتفضل بالعلم مع التقدير.`;
-    const proofreadInfikak = proofreadGeneratedLetter(
+    const proofreadInfikakReport = proofreadGeneratedLetter(
       rawInfikakText,
       [
         cleanNum,
@@ -514,9 +605,15 @@ export function ThreeRectanglesWorkspace({
         'ب.ظ',
       ],
       true,
-    ).text;
+    );
 
-    setInfOutputText(proofreadInfikak);
+    if (proofreadInfikakReport.warnings.length > 0) {
+      setInfWarning((prev) =>
+        [prev, ...proofreadInfikakReport.warnings].filter(Boolean).join(' • '),
+      );
+    }
+
+    setInfOutputText(proofreadInfikakReport.text);
   }
 
   function handleClearInfikak() {
@@ -533,7 +630,7 @@ export function ThreeRectanglesWorkspace({
   // Dispatch («الإيفادات») handlers
   function handleVehiclePlateChange(nextPlate: string) {
     setDispVehiclePlate(nextPlate);
-    const matched = findRegisteredVehicleByPlate(nextPlate, vehicles);
+    const matched = findRegisteredVehicleByPlate(nextPlate, availableVehicles);
     if (matched) {
       setDispVehicleType(matched.vehicleType);
     } else if (matchedRegisteredVehicle && !matched) {
@@ -547,6 +644,55 @@ export function ThreeRectanglesWorkspace({
     setDispVehiclePlate(veh.plateNumber);
     setDispVehicleType(veh.vehicleType);
     setPlateFocused(false);
+    setDispVehicleDropdownOpen(false);
+    setDispVehicleTypeDropdownOpen(false);
+    if (dispErrors.length > 0) setDispErrors([]);
+  }
+
+  function syncOutputIfPresent(nextDelegates: DispatchDelegateItem[]) {
+    if (!dispOutputText.trim()) return;
+    const res = buildOfficialDispatchLetter({
+      governorate: effectiveDispatchGovernorates[0] || '',
+      governorates: effectiveDispatchGovernorates,
+      dispatchDateIso: dispDateIso,
+      durationInput: dispDurationInput,
+      purpose: dispPurpose,
+      delegates: nextDelegates,
+      vehiclePlate: dispVehiclePlate,
+      vehicleType: dispVehicleType,
+      staffEntries,
+    });
+    if (res.valid) {
+      setDispOutputText(res.letterText);
+    }
+  }
+
+  function handleMoveDelegate(idx: number, direction: -1 | 1) {
+    const targetIdx = idx + direction;
+    if (targetIdx < 0 || targetIdx >= dispDelegates.length) return;
+    const next = dispDelegates.slice();
+    const [moved] = next.splice(idx, 1);
+    next.splice(targetIdx, 0, moved);
+    setDispDelegates(next);
+    syncOutputIfPresent(next);
+    if (dispErrors.length > 0) setDispErrors([]);
+  }
+
+  function handleReorderDelegates(fromIdx: number, toIdx: number) {
+    if (
+      fromIdx === toIdx ||
+      fromIdx < 0 ||
+      toIdx < 0 ||
+      fromIdx >= dispDelegates.length ||
+      toIdx >= dispDelegates.length
+    ) {
+      return;
+    }
+    const next = dispDelegates.slice();
+    const [moved] = next.splice(fromIdx, 1);
+    next.splice(toIdx, 0, moved);
+    setDispDelegates(next);
+    syncOutputIfPresent(next);
     if (dispErrors.length > 0) setDispErrors([]);
   }
 
@@ -556,7 +702,12 @@ export function ThreeRectanglesWorkspace({
   }
 
   function handleRemoveDelegateRow(id: string) {
-    setDispDelegates((prev) => (prev.length <= 1 ? prev : prev.filter((d) => d.id !== id)));
+    setDispDelegates((prev) => {
+      if (prev.length <= 1) return prev;
+      const next = prev.filter((d) => d.id !== id);
+      syncOutputIfPresent(next);
+      return next;
+    });
     if (dispErrors.length > 0) setDispErrors([]);
   }
 
@@ -582,12 +733,19 @@ export function ThreeRectanglesWorkspace({
 
   function handleClearDispatch() {
     setDispGovernorate('');
+    setDispGovernorates([]);
     setDispDateIso(baghdadToday.isoDate);
     setDispDurationInput('1');
+    setDispDurationMenuOpen(false);
     setDispPurpose('');
     setDispDelegates([makeDelegateRow('السيد')]);
+    setDraggedDelegateIdx(null);
+    setDragOverDelegateIdx(null);
     setDispVehiclePlate('');
     setDispVehicleType('');
+    setDispVehicleDropdownOpen(false);
+    setDispVehicleTypeDropdownOpen(false);
+    setPlateFocused(false);
     setDispOutputText('');
     setDispErrors([]);
     setDispWarnings([]);
@@ -638,16 +796,40 @@ export function ThreeRectanglesWorkspace({
     originalText.trim() || correctedText.trim() || summaryText.trim(),
   );
 
-  const govPreview = formatGovernoratePhrase(dispGovernorate);
+  const govPreview = formatGovernoratesPhrase(effectiveDispatchGovernorates);
   const plateTrimmed = dispVehiclePlate.trim();
   const isUnregisteredPlate = Boolean(
     plateTrimmed && !matchedRegisteredVehicle,
   );
 
+  function normalizeGovKey(label: string): string {
+    return normAr(label.trim().replace(/^محافظة\s+/u, '').trim());
+  }
+
+  function isGovernorateSelected(label: string): boolean {
+    const key = normalizeGovKey(label);
+    return dispGovernorates.some((item) => normalizeGovKey(item) === key);
+  }
+
   function handleSelectGovernorate(label: string) {
-    setDispGovernorate(label);
-    setGovDropdownOpen(false);
+    const clean = label.trim();
+    if (!clean) return;
+    const key = normalizeGovKey(clean);
+    setDispGovernorates((prev) => {
+      const exists = prev.some((item) => normalizeGovKey(item) === key);
+      if (exists) {
+        return prev.filter((item) => normalizeGovKey(item) !== key);
+      }
+      return dedupeGovernorates([...prev, clean]);
+    });
+    setDispGovernorate('');
     setGovHighlightIdx(0);
+    if (dispErrors.length > 0) setDispErrors([]);
+  }
+
+  function handleRemoveGovernorate(label: string) {
+    const key = normalizeGovKey(label);
+    setDispGovernorates((prev) => prev.filter((item) => normalizeGovKey(item) !== key));
     if (dispErrors.length > 0) setDispErrors([]);
   }
 
@@ -658,8 +840,20 @@ export function ThreeRectanglesWorkspace({
       setGovHighlightIdx(0);
       return;
     }
+    if (e.key === 'Backspace' && !dispGovernorate && dispGovernorates.length > 0) {
+      setDispGovernorates((prev) => prev.slice(0, -1));
+      return;
+    }
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      setGovDropdownOpen(false);
+      return;
+    }
     if (!govDropdownOpen || filteredDestinations.length === 0) {
-      if (e.key === 'Escape') setGovDropdownOpen(false);
+      if (e.key === 'Enter' && dispGovernorate.trim()) {
+        e.preventDefault();
+        handleSelectGovernorate(dispGovernorate.trim());
+      }
       return;
     }
     if (e.key === 'ArrowDown') {
@@ -675,10 +869,10 @@ export function ThreeRectanglesWorkspace({
       if (target) {
         e.preventDefault();
         handleSelectGovernorate(target.label);
+      } else if (dispGovernorate.trim()) {
+        e.preventDefault();
+        handleSelectGovernorate(dispGovernorate.trim());
       }
-    } else if (e.key === 'Escape') {
-      e.preventDefault();
-      setGovDropdownOpen(false);
     }
   }
 
@@ -720,6 +914,19 @@ export function ThreeRectanglesWorkspace({
           <button
             type="button"
             role="tab"
+            aria-selected={workspaceTask === 'leaves'}
+            onClick={() => setWorkspaceTask('leaves')}
+            className={`flex h-11 items-center gap-2.5 px-5 text-[15.5px] font-bold ${
+              workspaceTask === 'leaves' ? 'primary-action' : 'btn-secondary'
+            }`}
+          >
+            <CalendarOff className="h-5 w-5" strokeWidth={2.1} />
+            <span>الإجازات</span>
+          </button>
+
+          <button
+            type="button"
+            role="tab"
             aria-selected={workspaceTask === 'mobashara'}
             onClick={handleOpenMobasharaTask}
             className={`flex h-11 items-center gap-2.5 px-5 text-[15.5px] font-bold ${
@@ -742,6 +949,32 @@ export function ThreeRectanglesWorkspace({
             <Truck className="h-5 w-5" strokeWidth={2.1} />
             <span>الإيفادات</span>
           </button>
+
+          <button
+            type="button"
+            role="tab"
+            aria-selected={workspaceTask === 'outgoing_action'}
+            onClick={() => setWorkspaceTask('outgoing_action')}
+            className={`flex h-11 items-center gap-2.5 px-5 text-[15.5px] font-bold ${
+              workspaceTask === 'outgoing_action' ? 'primary-action' : 'btn-secondary'
+            }`}
+          >
+            <FileSearch className="h-5 w-5" strokeWidth={2.1} />
+            <span>عمل صادر</span>
+          </button>
+
+          <button
+            type="button"
+            role="tab"
+            aria-selected={workspaceTask === 'endorsements'}
+            onClick={() => setWorkspaceTask('endorsements')}
+            className={`flex h-11 items-center gap-2.5 px-5 text-[15.5px] font-bold ${
+              workspaceTask === 'endorsements' ? 'primary-action' : 'btn-secondary'
+            }`}
+          >
+            <FileCheck2 className="h-5 w-5" strokeWidth={2.1} />
+            <span>التأييدات الإدارية</span>
+          </button>
         </div>
 
         <span className="text-[13.5px] font-medium text-ink-muted">
@@ -749,7 +982,17 @@ export function ThreeRectanglesWorkspace({
         </span>
       </div>
 
-      {workspaceTask === 'dispatch' ? (
+      {workspaceTask === 'outgoing_action' ? (
+        <OutgoingActionView
+          authHeaders={authHeaders ?? (() => ({}))}
+          clockOffsetMs={clockOffsetMs}
+          onRecordHistory={onRecordHistory}
+        />
+      ) : workspaceTask === 'endorsements' ? (
+        <EndorsementsView rawNames={rawNames} onRecordHistory={onRecordHistory} />
+      ) : workspaceTask === 'leaves' ? (
+        <LeavesView rawNames={rawNames} clockOffsetMs={clockOffsetMs} />
+      ) : workspaceTask === 'dispatch' ? (
         <div className="flex w-full flex-col gap-6">
           {/* Method Selector: 1. الإعداد بالحقول vs 2. الكتابة المباشرة */}
           <div className="flex flex-wrap items-center gap-3">
@@ -789,16 +1032,13 @@ export function ThreeRectanglesWorkspace({
           </div>
 
           {dispInputMode === 'natural' ? (
-            <div className="grid grid-cols-1 gap-6 lg:grid-cols-12 lg:gap-8">
-              <section className="card-surface space-y-5 p-5 sm:p-7 lg:col-span-6">
+            <div className="grid grid-cols-1 gap-6 lg:grid-cols-2 lg:gap-8">
+              <section className="card-surface space-y-5 p-5 sm:p-7">
                 <div className="flex items-center gap-3 border-b border-line pb-3.5">
                   <span className="icon-badge flex h-10 w-10 items-center justify-center rounded-xl">
                     <Sparkles className="h-5 w-5" strokeWidth={2.1} />
                   </span>
-                  <div>
-                    <h2 className="text-[20px] font-bold text-rock">الكتابة المباشرة للإيفاد</h2>
-                    <p className="text-[13px] text-ink-muted">اكتب طلب الإيفاد بلغتك الطبيعية وسيقوم النظام باستخراج البيانات وفهمها تلقائياً</p>
-                  </div>
+                  <h2 className="text-[20px] font-bold text-rock">الكتابة المباشرة للإيفاد</h2>
                 </div>
 
                 {dispNaturalNotice && (
@@ -807,9 +1047,9 @@ export function ThreeRectanglesWorkspace({
                   </div>
                 )}
 
-                <div className="space-y-2">
-                  <label htmlFor="disp-natural-textarea" className="block text-[15px] font-bold text-rock">
-                    نص طلب الإيفاد:
+                <div>
+                  <label htmlFor="disp-natural-textarea" className="mb-1.5 block text-[15px] font-bold text-rock">
+                    نص طلب الإيفاد <span className="text-danger-ink">*</span>
                   </label>
                   <textarea
                     id="disp-natural-textarea"
@@ -817,7 +1057,7 @@ export function ThreeRectanglesWorkspace({
                     value={dispNaturalText}
                     onChange={(e) => setDispNaturalText(e.target.value)}
                     placeholder="مثال: إيفاد السيد فلان والسيد فلان إلى محافظة بابل لغرض المشاركة في محفل قرآني لمدة يومين..."
-                    className="w-full rounded-xl border border-line bg-canvas p-4 text-[15px] leading-relaxed text-ink focus:border-accent focus:outline-none"
+                    className="w-full rounded-xl border border-line bg-surface p-4 text-[15.5px] leading-relaxed text-ink focus:border-accent focus:outline-none"
                   />
                 </div>
 
@@ -825,7 +1065,7 @@ export function ThreeRectanglesWorkspace({
                   <button
                     type="button"
                     onClick={handleParseNaturalDispatch}
-                    className="primary-action flex h-12 flex-1 items-center justify-center gap-2 px-6 text-[15.5px] font-bold"
+                    className="btn-execute-3d flex h-12 flex-1 items-center justify-center gap-2.5 px-6 text-[16px] font-bold"
                   >
                     <Sparkles className="h-5 w-5" />
                     <span>فهم وتحويل الطلب إلى حقول ومعاينة</span>
@@ -833,7 +1073,7 @@ export function ThreeRectanglesWorkspace({
                   <button
                     type="button"
                     onClick={() => setDispInputMode('fields')}
-                    className="btn-secondary h-12 px-5 text-[15px] font-bold"
+                    className="clear-btn-3d flex h-12 items-center justify-center px-5 text-[15px] font-bold"
                   >
                     الانتقال للحقول
                   </button>
@@ -841,43 +1081,71 @@ export function ThreeRectanglesWorkspace({
               </section>
 
               {/* Directly-Editable Output Rectangle */}
-              <section
-                aria-label="نص كتاب الإيفاد"
-                className="card-surface flex flex-col overflow-hidden lg:col-span-6"
-              >
-                <div className="no-print flex items-center justify-between gap-3 border-b border-line bg-accent-soft px-6 py-4">
-                  <div className="flex items-center gap-3">
-                    <span className="icon-badge flex h-10 w-10 items-center justify-center rounded-xl">
-                      <FileText className="h-5 w-5" />
-                    </span>
-                    <h2 className="text-[18px] font-bold text-rock">معاينة كتاب الإيفاد النهائي</h2>
+              <div className="flex flex-col gap-3">
+                <section
+                  aria-label="نص كتاب الإيفاد"
+                  className="rect-surface-3d rect-frame-corrected flex min-h-[380px] flex-1 flex-col overflow-hidden"
+                >
+                  <div className="no-print flex items-center justify-between gap-3 border-b border-line bg-accent-soft px-6 py-4 sm:px-8">
+                    <div className="flex items-center gap-3.5">
+                      <span className="icon-badge flex h-11 w-11 items-center justify-center rounded-xl">
+                        <FileText className="h-6 w-6" strokeWidth={2.05} />
+                      </span>
+                      <h2 className="text-[21px] font-bold text-rock sm:text-[23px]">
+                        نص كتاب الإيفاد
+                      </h2>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleCopy('dispatch', dispOutputText)}
+                      disabled={!dispOutputText.trim()}
+                      title="نسخ كتاب الإيفاد"
+                      aria-label="نسخ كتاب الإيفاد"
+                      className="icon-btn-tactile flex h-12 items-center justify-center gap-2 rounded-xl px-3.5 text-[14.5px] font-bold disabled:cursor-not-allowed disabled:opacity-30"
+                    >
+                      {copiedTarget === 'dispatch' ? (
+                        <>
+                          <Check className="h-5.5 w-5.5 text-accent" strokeWidth={2.4} />
+                          <span className="text-accent">تم النسخ</span>
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="h-5.5 w-5.5" strokeWidth={1.95} />
+                          <span>نسخ النص</span>
+                        </>
+                      )}
+                    </button>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => handleCopy('dispatch', dispOutputText)}
-                    disabled={!dispOutputText.trim()}
-                    title="نسخ كتاب الإيفاد"
-                    className="btn-secondary flex h-10 w-10 items-center justify-center rounded-xl disabled:opacity-30"
-                  >
-                    {copiedTarget === 'dispatch' ? <Check className="h-5 w-5 text-accent" /> : <Copy className="h-5 w-5" />}
-                  </button>
-                </div>
-                <div className="p-4">
                   <textarea
                     id="dispatch-output-area-natural"
                     dir="rtl"
                     value={dispOutputText}
                     onChange={(e) => setDispOutputText(e.target.value)}
                     placeholder="سيظهر نص كتاب الإيفاد هنا بعد إدخال الطلب والتحويل..."
-                    className="min-h-[260px] max-h-[420px] w-full resize-y rounded-xl border border-line bg-canvas p-4 font-normal text-[15px] leading-relaxed text-ink focus:border-accent focus:outline-none"
+                    className={`min-h-[300px] flex-1 resize-y bg-transparent text-ink placeholder:text-ink-muted/55 focus:outline-none ${MAIN_TEXT_METRICS}`}
+                  />
+                </section>
+                <div className="no-print">
+                  <ElectronicBookButton
+                    variant="sectionFooter"
+                    onGetCopyPayload={() => {
+                      if (!dispOutputText.trim()) {
+                        const msg =
+                          'لا يوجد نص نهائي جاهز لكتاب الإيفاد حالياً. يرجى إدخال الطلب وتحويله أولاً.';
+                        setDispErrors([msg]);
+                        return { ok: false, reason: msg };
+                      }
+                      setDispErrors([]);
+                      return { ok: true, text: dispOutputText };
+                    }}
                   />
                 </div>
-              </section>
+              </div>
             </div>
           ) : (
-          <div className="grid grid-cols-1 gap-6 lg:grid-cols-12 lg:gap-8">
+          <div className="grid grid-cols-1 gap-6 lg:grid-cols-2 lg:gap-8">
             {/* الإيفادات Ordered Input Card */}
-            <section className="card-surface space-y-5 p-5 sm:p-7 lg:col-span-6">
+            <section className="card-surface space-y-5 p-5 sm:p-7">
               <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line pb-3.5">
                 <div className="flex items-center gap-3">
                   <span className="icon-badge flex h-10 w-10 items-center justify-center rounded-xl">
@@ -893,7 +1161,7 @@ export function ThreeRectanglesWorkspace({
                     className="btn-secondary flex h-9 items-center gap-1.5 rounded-xl px-3.5 text-[13px] font-bold"
                   >
                     <ExternalLink className="h-4 w-4" />
-                    <span>سجل عجلات القسم ({vehicles.length})</span>
+                    <span>سجل عجلات القسم ({availableVehicles.length})</span>
                   </button>
                 )}
               </div>
@@ -922,21 +1190,54 @@ export function ThreeRectanglesWorkspace({
                 </div>
               )}
 
-              {/* 1. المحافظة (قائمة منسدلة بالمحافظات الرسمية + قضاء عين التمر مع البحث الفوري) */}
+              {/* 1. المحافظة / وجهة الإيفاد (يدعم اختيار محافظة واحدة أو عدة محافظات دون تكرار) */}
               <div ref={govBoxRef} className="relative">
-                <div className="mb-1.5 flex items-center justify-between gap-2">
+                <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
                   <label
                     htmlFor="dispatch-governorate"
                     className="block text-[15px] font-bold text-rock"
                   >
-                    1. المحافظة / القضاء <span className="text-danger-ink">*</span>
+                    1. المحافظة / وجهة الإيفاد <span className="text-danger-ink">*</span>
                   </label>
                   {govPreview && (
                     <span className="text-[12.5px] font-semibold text-accent">
-                      سيُكتب في النص: «{govPreview}»
+                      سيُكتب في النص: «إلى {govPreview}»
                     </span>
                   )}
                 </div>
+
+                {dispGovernorates.length > 0 && (
+                  <div
+                    data-testid="dispatch-selected-governorates"
+                    className="mb-2 flex flex-wrap items-center gap-1.5"
+                  >
+                    {dispGovernorates.map((gov) => (
+                      <span
+                        key={gov}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-accent/40 bg-accent-soft px-2.5 py-1 text-[13.5px] font-bold text-rock"
+                      >
+                        <span>{gov}</span>
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveGovernorate(gov)}
+                          aria-label={`إزالة ${gov}`}
+                          className="flex h-4 w-4 items-center justify-center rounded-full text-accent transition-colors hover:bg-surface hover:text-danger-ink"
+                        >
+                          <X className="h-3 w-3" strokeWidth={2.5} />
+                        </button>
+                      </span>
+                    ))}
+                    {dispGovernorates.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={() => setDispGovernorates([])}
+                        className="px-1.5 text-[12px] font-bold text-ink-muted hover:text-danger-ink"
+                      >
+                        مسح الكل
+                      </button>
+                    )}
+                  </div>
+                )}
 
                 <div className="relative flex items-center">
                   <input
@@ -947,6 +1248,10 @@ export function ThreeRectanglesWorkspace({
                     aria-controls="dispatch-governorate-listbox"
                     aria-autocomplete="list"
                     value={dispGovernorate}
+                    onClick={() => {
+                      setGovDropdownOpen(true);
+                      setGovHighlightIdx(0);
+                    }}
                     onFocus={() => {
                       setGovDropdownOpen(true);
                       setGovHighlightIdx(0);
@@ -958,7 +1263,11 @@ export function ThreeRectanglesWorkspace({
                       if (dispErrors.length > 0) setDispErrors([]);
                     }}
                     onKeyDown={handleGovKeyDown}
-                    placeholder="اختر من القائمة أو ابحث (مثل: بغداد، كربلاء، قضاء عين التمر)..."
+                    placeholder={
+                      dispGovernorates.length > 0
+                        ? 'أضف محافظة أخرى من القائمة أو اكتبها...'
+                        : 'اختر محافظة أو أكثر (مثل: بابل، واسط، النجف)...'
+                    }
                     autoComplete="off"
                     className="h-12 w-full rounded-xl border border-line bg-surface pr-4 pl-12 text-[15.5px] font-semibold text-ink focus:border-accent focus:outline-none"
                   />
@@ -983,17 +1292,18 @@ export function ThreeRectanglesWorkspace({
                   <div
                     id="dispatch-governorate-listbox"
                     role="listbox"
+                    aria-multiselectable="true"
                     aria-label="قائمة محافظات العراق الرسمية وقضاء عين التمر"
                     className="absolute right-0 left-0 z-30 mt-1.5 max-h-60 overflow-auto rounded-xl border border-line bg-surface py-1 shadow-xl"
                   >
                     {filteredDestinations.length === 0 ? (
                       <div className="px-4 py-3 text-[13.5px] text-ink-muted">
-                        لا توجد محافظة مطابقة ضمن القائمة — يمكنك الاعتماد على النص المدخل مباشرةً.
+                        لا توجد محافظة مطابقة ضمن القائمة — اضغط Enter لإضافتها أو اعتمد النص المدخل مباشرةً.
                       </div>
                     ) : (
                       filteredDestinations.map((item, idx) => {
                         const isActive = idx === govHighlightIdx;
-                        const isSelected = dispGovernorate.trim() === item.label;
+                        const isSelected = isGovernorateSelected(item.label);
                         return (
                           <button
                             key={item.label}
@@ -1013,7 +1323,18 @@ export function ThreeRectanglesWorkspace({
                                   : 'text-ink hover:bg-accent-soft/60'
                             }`}
                           >
-                            <span>{item.label}</span>
+                            <span className="flex items-center gap-2">
+                              <span
+                                className={`flex h-4 w-4 shrink-0 items-center justify-center rounded border ${
+                                  isSelected
+                                    ? 'border-accent bg-accent text-on-primary'
+                                    : 'border-line bg-surface'
+                                }`}
+                              >
+                                {isSelected && <Check className="h-3 w-3" strokeWidth={3} />}
+                              </span>
+                              <span>{item.label}</span>
+                            </span>
                             {item.label === 'قضاء عين التمر' && (
                               <span className="text-[12px] font-semibold text-accent">
                                 قضاء
@@ -1044,34 +1365,104 @@ export function ThreeRectanglesWorkspace({
                   />
                 </div>
 
-                <div className="sm:col-span-5">
+                <div className="sm:col-span-5" ref={dispDurationComboRef}>
                   <label
                     htmlFor="dispatch-duration"
                     className="mb-1.5 block text-[15px] font-bold text-rock"
                   >
-                    3. عدد أيام الإيفاد <span className="text-danger-ink">*</span>
+                    3. عدد أيام الإيفاد (1 – 100){' '}
+                    <span className="text-danger-ink">*</span>
                   </label>
-                  <select
-                    id="dispatch-duration"
-                    value={dispDurationInput}
-                    onChange={(e) => {
-                      setDispDurationInput(e.target.value);
-                      if (dispErrors.length > 0) setDispErrors([]);
-                    }}
-                    className="h-12 w-full rounded-xl border border-line bg-surface px-4 text-[15.5px] font-bold text-ink focus:border-accent focus:outline-none"
-                  >
-                    {DISPATCH_DURATION_OPTIONS.map((num) => (
-                      <option key={num} value={String(num)}>
-                        {num === 1
-                          ? '1 (يوم واحد)'
-                          : num === 2
-                            ? '2 (يومان)'
-                            : num <= 10
-                              ? `${num} (أيام)`
-                              : `${num} (يوماً)`}
-                      </option>
-                    ))}
-                  </select>
+                  <div className="relative">
+                    <input
+                      id="dispatch-duration"
+                      name="dispatch_duration_days_field"
+                      type="text"
+                      inputMode="numeric"
+                      autoComplete="off"
+                      autoCorrect="off"
+                      autoCapitalize="off"
+                      spellCheck={false}
+                      data-lpignore="true"
+                      role="combobox"
+                      aria-autocomplete="none"
+                      aria-expanded={dispDurationMenuOpen}
+                      aria-controls="dispatch-duration-listbox"
+                      aria-invalid={!dispDurationValidation.valid}
+                      value={dispDurationInput}
+                      onClick={() => setDispDurationMenuOpen(true)}
+                      onChange={(e) => {
+                        setDispDurationInput(e.target.value);
+                        if (dispDurationMenuOpen) setDispDurationMenuOpen(false);
+                        if (dispErrors.length > 0) setDispErrors([]);
+                      }}
+                      placeholder="1 – 100"
+                      className={`h-12 w-full rounded-xl border bg-surface pr-4 pl-12 text-[16.5px] font-bold text-ink focus:outline-none ${
+                        dispDurationValidation.valid
+                          ? 'border-line focus:border-accent'
+                          : 'border-danger-ink focus:border-danger-ink'
+                      }`}
+                    />
+                    <button
+                      type="button"
+                      aria-label="فتح قائمة عدد أيام الإيفاد من 1 إلى 100"
+                      onClick={() => setDispDurationMenuOpen((prev) => !prev)}
+                      className="icon-btn-tactile absolute top-1/2 left-1.5 flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded-lg"
+                    >
+                      <ChevronDown
+                        className={`h-5 w-5 transition-transform duration-150 ${
+                          dispDurationMenuOpen ? 'rotate-180' : ''
+                        }`}
+                      />
+                    </button>
+
+                    {dispDurationMenuOpen && (
+                      <div
+                        id="dispatch-duration-listbox"
+                        role="listbox"
+                        aria-label="قائمة أيام الإيفاد من 1 إلى 100"
+                        className="absolute right-0 left-0 z-30 mt-1.5 max-h-64 min-w-[260px] overflow-y-auto rounded-xl border border-line bg-surface p-2 shadow-xl sm:left-0 sm:right-auto sm:w-[360px]"
+                      >
+                        <div className="grid grid-cols-5 gap-1.5 sm:grid-cols-10">
+                          {DISPATCH_DURATION_OPTIONS.map((dayNum) => {
+                            const active =
+                              dispDurationValidation.valid &&
+                              dispDurationValidation.days === dayNum;
+                            return (
+                              <button
+                                key={dayNum}
+                                type="button"
+                                role="option"
+                                aria-selected={active}
+                                onMouseDown={(e) => {
+                                  e.preventDefault();
+                                  setDispDurationInput(String(dayNum));
+                                  setDispDurationMenuOpen(false);
+                                  if (dispErrors.length > 0) setDispErrors([]);
+                                }}
+                                className={`rounded-lg py-2 text-center font-mono text-[14.5px] font-bold transition-colors ${
+                                  active
+                                    ? 'bg-accent text-on-primary'
+                                    : 'text-ink hover:bg-accent-soft hover:text-accent'
+                                }`}
+                              >
+                                {dayNum}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                  {!dispDurationValidation.valid && (
+                    <p
+                      role="alert"
+                      data-testid="dispatch-duration-error"
+                      className="mt-1 text-[12.5px] font-bold text-danger-ink"
+                    >
+                      {dispDurationValidation.error}
+                    </p>
+                  )}
                 </div>
               </div>
 
@@ -1137,64 +1528,162 @@ export function ThreeRectanglesWorkspace({
                   </button>
                 </div>
 
-                <div className="space-y-3">
-                  {dispDelegates.map((del, idx) => (
-                    <div
-                      key={del.id}
-                      data-testid={`dispatch-delegate-row-${idx}`}
-                      className="grid grid-cols-1 gap-2.5 rounded-xl border border-line bg-surface p-3 sm:grid-cols-12 sm:items-center"
-                    >
-                      <div className="flex items-center gap-2 sm:col-span-4">
-                        <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-accent-soft font-mono text-[13px] font-bold text-accent">
-                          {idx + 1}
-                        </span>
-                        <select
-                          aria-label={`صفة المكلف رقم ${idx + 1}`}
-                          value={del.role}
-                          onChange={(e) =>
-                            handleUpdateDelegateRole(
-                              del.id,
-                              e.target.value as DispatchDelegateRole,
-                            )
+                <div className="space-y-2.5">
+                  {dispDelegates.map((del, idx) => {
+                    const isDragged = draggedDelegateIdx === idx;
+                    const isDragTarget =
+                      dragOverDelegateIdx === idx && draggedDelegateIdx !== null && draggedDelegateIdx !== idx;
+                    return (
+                      <div
+                        key={del.id}
+                        data-testid={`dispatch-delegate-row-${idx}`}
+                        draggable={dispDelegates.length > 1}
+                        onDragStart={(e) => {
+                          const targetEl = e.target as HTMLElement | null;
+                          if (
+                            targetEl &&
+                            (targetEl.tagName === 'INPUT' ||
+                              targetEl.tagName === 'SELECT' ||
+                              targetEl.closest('button'))
+                          ) {
+                            e.preventDefault();
+                            return;
                           }
-                          className="h-11 w-full rounded-xl border border-line bg-canvas px-3 text-[14.5px] font-bold text-ink focus:border-accent focus:outline-none"
-                        >
-                          {DISPATCH_DELEGATE_ROLES.map((roleOpt) => (
-                            <option key={roleOpt} value={roleOpt}>
-                              {roleOpt}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-
-                      <div className="sm:col-span-7">
-                        <StaffSearchInput
-                          staffEntries={staffEntries}
-                          mode="single"
-                          inputId={`dispatch-delegate-staff-${idx}`}
-                          ariaLabel={`اختيار المنتسب رقم ${idx + 1}`}
-                          placeholder="ابحث بالاسم أو الرقم الوظيفي..."
-                          value={del.staff}
-                          onChangeSingle={(picked) =>
-                            handleUpdateDelegateStaff(del.id, picked)
+                          setDraggedDelegateIdx(idx);
+                          e.dataTransfer.effectAllowed = 'move';
+                          e.dataTransfer.setData('text/plain', String(idx));
+                        }}
+                        onDragOver={(e) => {
+                          if (draggedDelegateIdx === null) return;
+                          e.preventDefault();
+                          e.dataTransfer.dropEffect = 'move';
+                          if (dragOverDelegateIdx !== idx) {
+                            setDragOverDelegateIdx(idx);
                           }
-                        />
-                      </div>
+                        }}
+                        onDragLeave={() => {
+                          if (dragOverDelegateIdx === idx) {
+                            setDragOverDelegateIdx(null);
+                          }
+                        }}
+                        onDrop={(e) => {
+                          e.preventDefault();
+                          const rawFrom = e.dataTransfer.getData('text/plain');
+                          const fromIdx =
+                            draggedDelegateIdx !== null
+                              ? draggedDelegateIdx
+                              : Number.parseInt(rawFrom, 10);
+                          if (Number.isInteger(fromIdx)) {
+                            handleReorderDelegates(fromIdx, idx);
+                          }
+                          setDraggedDelegateIdx(null);
+                          setDragOverDelegateIdx(null);
+                        }}
+                        onDragEnd={() => {
+                          setDraggedDelegateIdx(null);
+                          setDragOverDelegateIdx(null);
+                        }}
+                        className={`flex flex-col gap-2 rounded-xl border p-2.5 transition-all sm:flex-row sm:items-center ${
+                          isDragTarget
+                            ? 'border-accent bg-accent-soft/60 ring-2 ring-accent/35'
+                            : 'border-line bg-surface'
+                        } ${isDragged ? 'opacity-50' : ''}`}
+                      >
+                        {/* Sequence badge + Up/Down reorder arrows + drag grip + role */}
+                        <div className="flex shrink-0 items-center gap-1.5 sm:w-[196px]">
+                          {dispDelegates.length > 1 && (
+                            <span
+                              title="اسحب لإعادة الترتيب"
+                              className="cursor-grab text-ink-muted/70 hover:text-accent active:cursor-grabbing"
+                            >
+                              <GripVertical className="h-4 w-4" />
+                            </span>
+                          )}
 
-                      <div className="flex justify-end sm:col-span-1">
-                        <button
-                          type="button"
-                          onClick={() => handleRemoveDelegateRow(del.id)}
-                          disabled={dispDelegates.length <= 1}
-                          title="حذف هذا المكلف"
-                          aria-label={`حذف المكلف رقم ${idx + 1}`}
-                          className="btn-secondary flex h-10 w-10 items-center justify-center rounded-xl text-danger-ink disabled:cursor-not-allowed disabled:opacity-35"
-                        >
-                          <X className="h-4 w-4" />
-                        </button>
+                          <span
+                            data-testid={`dispatch-delegate-seq-${idx}`}
+                            className="flex h-8 w-7 shrink-0 items-center justify-center rounded-lg bg-accent-soft font-mono text-[13.5px] font-bold text-accent"
+                          >
+                            {idx + 1}
+                          </span>
+
+                          <div className="flex flex-col gap-0.5">
+                            <button
+                              type="button"
+                              data-testid={`dispatch-delegate-up-${idx}`}
+                              disabled={idx === 0}
+                              onClick={() => handleMoveDelegate(idx, -1)}
+                              title="تقديم للأعلى"
+                              aria-label={`تقديم المكلف رقم ${idx + 1} للأعلى`}
+                              className="flex h-4 w-5 items-center justify-center rounded border border-line bg-canvas text-rock transition-colors hover:bg-accent-soft hover:text-accent disabled:cursor-not-allowed disabled:opacity-30"
+                            >
+                              <ChevronUp className="h-3 w-3" strokeWidth={2.6} />
+                            </button>
+                            <button
+                              type="button"
+                              data-testid={`dispatch-delegate-down-${idx}`}
+                              disabled={idx === dispDelegates.length - 1}
+                              onClick={() => handleMoveDelegate(idx, 1)}
+                              title="تأخير للأسفل"
+                              aria-label={`تأخير المكلف رقم ${idx + 1} للأسفل`}
+                              className="flex h-4 w-5 items-center justify-center rounded border border-line bg-canvas text-rock transition-colors hover:bg-accent-soft hover:text-accent disabled:cursor-not-allowed disabled:opacity-30"
+                            >
+                              <ChevronDown className="h-3 w-3" strokeWidth={2.6} />
+                            </button>
+                          </div>
+
+                          <select
+                            aria-label={`صفة المكلف رقم ${idx + 1}`}
+                            value={del.role}
+                            onChange={(e) =>
+                              handleUpdateDelegateRole(
+                                del.id,
+                                e.target.value as DispatchDelegateRole,
+                              )
+                            }
+                            className="h-11 min-w-0 flex-1 rounded-xl border border-line bg-canvas px-2.5 text-[14px] font-bold text-ink focus:border-accent focus:outline-none"
+                          >
+                            {DISPATCH_DELEGATE_ROLES.map((roleOpt) => (
+                              <option key={roleOpt} value={roleOpt}>
+                                {roleOpt}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+
+                        {/* Staff search / compact single-line horizontal selected card */}
+                        <div className="min-w-0 flex-1">
+                          <StaffSearchInput
+                            staffEntries={staffEntries}
+                            mode="single"
+                            inputId={`dispatch-delegate-staff-${idx}`}
+                            ariaLabel={`اختيار المنتسب رقم ${idx + 1}`}
+                            placeholder="ابحث بالاسم أو الرقم الوظيفي..."
+                            value={del.staff}
+                            compactSelectedCard
+                            hideClearSelectionButton
+                            onChangeSingle={(picked) =>
+                              handleUpdateDelegateStaff(del.id, picked)
+                            }
+                          />
+                        </div>
+
+                        {/* Circular delete row button (X) on the left */}
+                        <div className="flex shrink-0 justify-end">
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveDelegateRow(del.id)}
+                            disabled={dispDelegates.length <= 1}
+                            title="حذف هذا الصف"
+                            aria-label={`حذف المكلف رقم ${idx + 1}`}
+                            className="btn-secondary flex h-9 w-9 items-center justify-center rounded-full text-danger-ink disabled:cursor-not-allowed disabled:opacity-35"
+                          >
+                            <X className="h-4 w-4" />
+                          </button>
+                        </div>
                       </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               </div>
 
@@ -1225,76 +1714,212 @@ export function ThreeRectanglesWorkspace({
                 </div>
 
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  <div className="relative">
+                  <div className="relative" ref={vehicleComboRef}>
                     <label
                       htmlFor="dispatch-vehicle-plate"
                       className="mb-1.5 block text-[14px] font-bold text-rock"
                     >
                       رقم العجلة {hasDriverDelegate && <span className="text-danger-ink">*</span>}
                     </label>
-                    <input
-                      id="dispatch-vehicle-plate"
-                      type="text"
-                      value={dispVehiclePlate}
-                      onFocus={() => setPlateFocused(true)}
-                      onBlur={() => {
-                        window.setTimeout(() => setPlateFocused(false), 140);
-                      }}
-                      onChange={(e) => handleVehiclePlateChange(e.target.value)}
-                      placeholder="اكتب رقم العجلة..."
-                      autoComplete="off"
-                      className="h-11 w-full rounded-xl border border-line bg-surface px-3.5 text-[15px] font-semibold text-ink focus:border-accent focus:outline-none"
-                    />
+                    <div className="relative">
+                      <input
+                        id="dispatch-vehicle-plate"
+                        name="dispatch_vehicle_plate_field"
+                        type="text"
+                        autoComplete="off"
+                        autoCorrect="off"
+                        autoCapitalize="off"
+                        spellCheck={false}
+                        data-lpignore="true"
+                        role="combobox"
+                        aria-expanded={dispVehicleDropdownOpen || (plateFocused && plateSuggestions.length > 0)}
+                        aria-controls="dispatch-vehicle-listbox"
+                        value={dispVehiclePlate}
+                        onClick={() => {
+                          setDispVehicleDropdownOpen(true);
+                          setDispVehicleTypeDropdownOpen(false);
+                          setPlateFocused(true);
+                        }}
+                        onFocus={() => setPlateFocused(true)}
+                        onChange={(e) => {
+                          handleVehiclePlateChange(e.target.value);
+                          if (dispVehicleDropdownOpen) setDispVehicleDropdownOpen(false);
+                        }}
+                        placeholder="اكتب الرقم أو اختر من القائمة..."
+                        className="h-11 w-full rounded-xl border border-line bg-surface pr-3.5 pl-11 text-[15px] font-semibold text-ink focus:border-accent focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        aria-label="عرض قائمة عجلات القسم"
+                        data-testid="dispatch-vehicle-dropdown-btn"
+                        onClick={() => {
+                          setDispVehicleDropdownOpen((prev) => !prev);
+                          setPlateFocused(false);
+                        }}
+                        className="icon-btn-tactile absolute top-1/2 left-1.5 flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-lg"
+                      >
+                        <ChevronDown
+                          className={`h-4 w-4 transition-transform duration-150 ${
+                            dispVehicleDropdownOpen ? 'rotate-180' : ''
+                          }`}
+                        />
+                      </button>
+                    </div>
 
-                    {plateFocused &&
-                      plateTrimmed.length > 0 &&
-                      !matchedRegisteredVehicle &&
-                      plateSuggestions.length > 0 && (
-                        <div className="absolute right-0 left-0 z-20 mt-1 max-h-44 overflow-auto rounded-xl border border-line bg-surface shadow-lg">
-                          {plateSuggestions.map((veh) => (
-                            <button
-                              key={veh.id}
-                              type="button"
-                              onMouseDown={(ev) => {
-                                ev.preventDefault();
-                                handleSelectRegisteredVehicle(veh);
-                              }}
-                              className="flex w-full items-center justify-between gap-2 px-3.5 py-2 text-right text-[13.5px] hover:bg-accent-soft"
-                            >
-                              <span className="font-bold text-rock">
-                                {veh.plateNumber}
-                              </span>
-                              <span className="text-ink-muted">
-                                {veh.vehicleType}
-                              </span>
-                            </button>
-                          ))}
-                        </div>
-                      )}
+                    {(dispVehicleDropdownOpen ||
+                      (plateFocused &&
+                        plateTrimmed.length > 0 &&
+                        !matchedRegisteredVehicle &&
+                        plateSuggestions.length > 0)) && (
+                      <div
+                        id="dispatch-vehicle-listbox"
+                        role="listbox"
+                        aria-label="قائمة عجلات القسم"
+                        className="absolute right-0 left-0 z-30 mt-1 max-h-60 overflow-auto rounded-xl border border-line bg-surface p-1 shadow-xl"
+                      >
+                        {(dispVehicleDropdownOpen ? availableVehicles : plateSuggestions).length === 0 ? (
+                          <div className="px-3.5 py-2.5 text-center text-[13.5px] font-semibold text-ink-muted">
+                            لا توجد عجلات مسجلة
+                          </div>
+                        ) : (
+                          (dispVehicleDropdownOpen ? availableVehicles : plateSuggestions).map((veh) => {
+                            const isSelected =
+                              matchedRegisteredVehicle?.id === veh.id;
+                            return (
+                              <button
+                                key={veh.id}
+                                type="button"
+                                role="option"
+                                aria-selected={isSelected}
+                                onMouseDown={(ev) => {
+                                  ev.preventDefault();
+                                  handleSelectRegisteredVehicle(veh);
+                                }}
+                                className={`flex w-full items-center justify-between gap-2 rounded-lg px-3.5 py-2 text-right text-[14px] transition-colors ${
+                                  isSelected
+                                    ? 'bg-accent text-on-primary font-bold'
+                                    : 'hover:bg-accent-soft'
+                                }`}
+                              >
+                                <span
+                                  className={`font-mono font-bold ${
+                                    isSelected ? 'text-on-primary' : 'text-rock'
+                                  }`}
+                                >
+                                  {veh.plateNumber}
+                                </span>
+                                <span
+                                  className={
+                                    isSelected ? 'text-on-primary/90' : 'text-ink-muted'
+                                  }
+                                >
+                                  {veh.vehicleType}
+                                </span>
+                              </button>
+                            );
+                          })
+                        )}
+                      </div>
+                    )}
                   </div>
 
-                  <div>
+                  <div className="relative" ref={vehicleTypeComboRef}>
                     <label
                       htmlFor="dispatch-vehicle-type"
                       className="mb-1.5 block text-[14px] font-bold text-rock"
                     >
                       نوع العجلة {hasDriverDelegate && <span className="text-danger-ink">*</span>}
                     </label>
-                    <input
-                      id="dispatch-vehicle-type"
-                      type="text"
-                      value={dispVehicleType}
-                      onChange={(e) => {
-                        setDispVehicleType(e.target.value);
-                        if (dispErrors.length > 0) setDispErrors([]);
-                      }}
-                      placeholder={
-                        isUnregisteredPlate
-                          ? 'أدخل نوع العجلة يدوياً لهذا الإيفاد...'
-                          : 'يُعبأ تلقائياً إذا كانت العجلة مسجلة...'
-                      }
-                      className="h-11 w-full rounded-xl border border-line bg-surface px-3.5 text-[15px] font-semibold text-ink focus:border-accent focus:outline-none"
-                    />
+                    <div className="relative">
+                      <input
+                        id="dispatch-vehicle-type"
+                        name="dispatch_vehicle_type_field"
+                        type="text"
+                        autoComplete="off"
+                        autoCorrect="off"
+                        autoCapitalize="off"
+                        spellCheck={false}
+                        data-lpignore="true"
+                        role="combobox"
+                        aria-expanded={dispVehicleTypeDropdownOpen}
+                        aria-controls="dispatch-vehicle-type-listbox"
+                        value={dispVehicleType}
+                        onClick={() => {
+                          setDispVehicleTypeDropdownOpen(true);
+                          setDispVehicleDropdownOpen(false);
+                          setPlateFocused(false);
+                        }}
+                        onChange={(e) => {
+                          setDispVehicleType(e.target.value);
+                          if (dispVehicleTypeDropdownOpen) setDispVehicleTypeDropdownOpen(false);
+                          if (dispErrors.length > 0) setDispErrors([]);
+                        }}
+                        placeholder={
+                          isUnregisteredPlate
+                            ? 'أدخل نوع العجلة يدوياً لهذا الإيفاد...'
+                            : 'اكتب النوع أو اختر عجلة من القائمة...'
+                        }
+                        className="h-11 w-full rounded-xl border border-line bg-surface pr-3.5 pl-11 text-[15px] font-semibold text-ink focus:border-accent focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        aria-label="عرض قائمة أنواع وأرقام العجلات"
+                        data-testid="dispatch-vehicle-type-dropdown-btn"
+                        onClick={() => {
+                          setDispVehicleTypeDropdownOpen((prev) => !prev);
+                          setDispVehicleDropdownOpen(false);
+                          setPlateFocused(false);
+                        }}
+                        className="icon-btn-tactile absolute top-1/2 left-1.5 flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-lg"
+                      >
+                        <ChevronDown
+                          className={`h-4 w-4 transition-transform duration-150 ${
+                            dispVehicleTypeDropdownOpen ? 'rotate-180' : ''
+                          }`}
+                        />
+                      </button>
+                    </div>
+
+                    {dispVehicleTypeDropdownOpen && (
+                      <div
+                        id="dispatch-vehicle-type-listbox"
+                        role="listbox"
+                        aria-label="قائمة العجلات بالنوع والرقم"
+                        className="absolute right-0 left-0 z-30 mt-1 max-h-60 overflow-auto rounded-xl border border-line bg-surface p-1 shadow-xl"
+                      >
+                        {availableVehicles.map((veh) => {
+                          const isSelected = matchedRegisteredVehicle?.id === veh.id;
+                          return (
+                            <button
+                              key={veh.id}
+                              type="button"
+                              role="option"
+                              aria-selected={isSelected}
+                              onMouseDown={(ev) => {
+                                ev.preventDefault();
+                                handleSelectRegisteredVehicle(veh);
+                              }}
+                              className={`flex w-full items-center justify-between gap-2 rounded-lg px-3.5 py-2 text-right text-[14px] transition-colors ${
+                                isSelected
+                                  ? 'bg-accent text-on-primary font-bold'
+                                  : 'hover:bg-accent-soft'
+                              }`}
+                            >
+                              <span className={isSelected ? 'text-on-primary' : 'font-bold text-rock'}>
+                                {veh.vehicleType}
+                              </span>
+                              <span
+                                className={`font-mono font-bold ${
+                                  isSelected ? 'text-on-primary/90' : 'text-accent'
+                                }`}
+                              >
+                                {veh.plateNumber}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
                   </div>
                 </div>
 
@@ -1365,37 +1990,43 @@ export function ThreeRectanglesWorkspace({
             </section>
 
             {/* الإيفادات Directly-Editable Output Rectangle */}
-            <section
-              aria-label="نص كتاب الإيفاد"
-              className="card-surface flex flex-col overflow-hidden lg:col-span-6"
-            >
-              <div className="no-print flex items-center justify-between gap-3 border-b border-line bg-accent-soft px-6 py-4 sm:px-8">
-                <div className="flex items-center gap-3.5">
-                  <span className="icon-badge flex h-11 w-11 items-center justify-center rounded-xl">
-                    <FileText className="h-6 w-6" strokeWidth={2.05} />
-                  </span>
-                  <h2 className="text-[20px] font-bold text-rock sm:text-[22px]">
-                    نص كتاب الإيفاد
-                  </h2>
+            <div className="flex flex-col gap-3">
+              <section
+                aria-label="نص كتاب الإيفاد"
+                className="rect-surface-3d rect-frame-corrected flex min-h-[380px] flex-1 flex-col overflow-hidden"
+              >
+                <div className="no-print flex items-center justify-between gap-3 border-b border-line bg-accent-soft px-6 py-4 sm:px-8">
+                  <div className="flex items-center gap-3.5">
+                    <span className="icon-badge flex h-11 w-11 items-center justify-center rounded-xl">
+                      <FileText className="h-6 w-6" strokeWidth={2.05} />
+                    </span>
+                    <h2 className="text-[21px] font-bold text-rock sm:text-[23px]">
+                      نص كتاب الإيفاد
+                    </h2>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => handleCopy('dispatch', dispOutputText)}
+                    disabled={!dispOutputText.trim()}
+                    title="نسخ كتاب الإيفاد"
+                    aria-label="نسخ كتاب الإيفاد"
+                    className="icon-btn-tactile flex h-12 items-center justify-center gap-2 rounded-xl px-3.5 text-[14.5px] font-bold disabled:cursor-not-allowed disabled:opacity-30"
+                  >
+                    {copiedTarget === 'dispatch' ? (
+                      <>
+                        <Check className="h-5.5 w-5.5 text-accent" strokeWidth={2.4} />
+                        <span className="text-accent">تم النسخ</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="h-5.5 w-5.5" strokeWidth={1.95} />
+                        <span>نسخ النص</span>
+                      </>
+                    )}
+                  </button>
                 </div>
 
-                <button
-                  type="button"
-                  onClick={() => handleCopy('dispatch', dispOutputText)}
-                  disabled={!dispOutputText.trim()}
-                  title="نسخ كتاب الإيفاد"
-                  aria-label="نسخ كتاب الإيفاد"
-                  className="icon-btn-tactile flex h-11 w-11 items-center justify-center rounded-xl disabled:cursor-not-allowed disabled:opacity-30"
-                >
-                  {copiedTarget === 'dispatch' ? (
-                    <Check className="h-5 w-5 text-accent" strokeWidth={2.4} />
-                  ) : (
-                    <Copy className="h-5 w-5" strokeWidth={1.95} />
-                  )}
-                </button>
-              </div>
-
-              <div className="p-4 sm:p-5">
                 <textarea
                   id="dispatch-output-area"
                   dir="rtl"
@@ -1403,10 +2034,25 @@ export function ThreeRectanglesWorkspace({
                   onChange={(e) => setDispOutputText(e.target.value)}
                   placeholder="أكمل بيانات الإيفاد، راجع تاريخ العودة والمعاينة ثم اضغط «إنشاء كتاب الإيفاد» ليظهر النص النهائي هنا جاهزاً للتعديل والنسخ..."
                   aria-label="نص كتاب الإيفاد النهائي"
-                  className="min-h-[260px] max-h-[420px] w-full resize-y rounded-xl border border-line bg-canvas p-4 font-normal text-[15px] leading-relaxed text-ink focus:border-accent focus:outline-none"
+                  className={`min-h-[300px] flex-1 resize-y bg-transparent text-ink placeholder:text-ink-muted/55 focus:outline-none ${MAIN_TEXT_METRICS}`}
+                />
+              </section>
+              <div className="no-print">
+                <ElectronicBookButton
+                  variant="sectionFooter"
+                  onGetCopyPayload={() => {
+                    if (!dispOutputText.trim()) {
+                      const msg =
+                        'لا يوجد نص نهائي جاهز لكتاب الإيفاد حالياً. يرجى إكمال البيانات والضغط على «إنشاء كتاب الإيفاد» أولاً.';
+                      setDispErrors([msg]);
+                      return { ok: false, reason: msg };
+                    }
+                    setDispErrors([]);
+                    return { ok: true, text: dispOutputText };
+                  }}
                 />
               </div>
-            </section>
+            </div>
           </div>
           )}
         </div>
@@ -1600,46 +2246,63 @@ export function ThreeRectanglesWorkspace({
               </section>
 
               {/* المباشرات Directly-Editable Output Rectangle */}
-              <section
-                aria-label="نص كتاب المباشرة"
-                className="rect-surface-3d rect-frame-corrected flex min-h-[380px] flex-col overflow-hidden"
-              >
-                <div className="no-print flex items-center justify-between gap-3 border-b border-line bg-accent-soft px-6 py-4 sm:px-8">
-                  <div className="flex items-center gap-3.5">
-                    <span className="icon-badge flex h-11 w-11 items-center justify-center rounded-xl">
-                      <FileText className="h-6 w-6" strokeWidth={2.05} />
-                    </span>
-                    <h2 className="text-[21px] font-bold text-rock sm:text-[23px]">
-                      نص كتاب المباشرة
-                    </h2>
+              <div className="flex flex-col gap-3">
+                <section
+                  aria-label="نص كتاب المباشرة"
+                  className="rect-surface-3d rect-frame-corrected flex min-h-[380px] flex-1 flex-col overflow-hidden"
+                >
+                  <div className="no-print flex items-center justify-between gap-3 border-b border-line bg-accent-soft px-6 py-4 sm:px-8">
+                    <div className="flex items-center gap-3.5">
+                      <span className="icon-badge flex h-11 w-11 items-center justify-center rounded-xl">
+                        <FileText className="h-6 w-6" strokeWidth={2.05} />
+                      </span>
+                      <h2 className="text-[21px] font-bold text-rock sm:text-[23px]">
+                        نص كتاب المباشرة
+                      </h2>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => handleCopy('mobashara', mobOutputText)}
+                      disabled={!mobOutputText.trim()}
+                      title="نسخ كتاب المباشرة"
+                      aria-label="نسخ كتاب المباشرة"
+                      className="icon-btn-tactile flex h-12 w-12 items-center justify-center rounded-xl disabled:cursor-not-allowed disabled:opacity-30"
+                    >
+                      {copiedTarget === 'mobashara' ? (
+                        <Check className="h-6 w-6 text-accent" strokeWidth={2.4} />
+                      ) : (
+                        <Copy className="h-6 w-6" strokeWidth={1.95} />
+                      )}
+                    </button>
                   </div>
 
-                  <button
-                    type="button"
-                    onClick={() => handleCopy('mobashara', mobOutputText)}
-                    disabled={!mobOutputText.trim()}
-                    title="نسخ كتاب المباشرة"
-                    aria-label="نسخ كتاب المباشرة"
-                    className="icon-btn-tactile flex h-12 w-12 items-center justify-center rounded-xl disabled:cursor-not-allowed disabled:opacity-30"
-                  >
-                    {copiedTarget === 'mobashara' ? (
-                      <Check className="h-6 w-6 text-accent" strokeWidth={2.4} />
-                    ) : (
-                      <Copy className="h-6 w-6" strokeWidth={1.95} />
-                    )}
-                  </button>
+                  <textarea
+                    id="mobashara-output-area"
+                    dir="rtl"
+                    value={mobOutputText}
+                    onChange={(e) => setMobOutputText(e.target.value)}
+                    placeholder="أكمل البيانات ثم اضغط «إنشاء كتاب المباشرة» ليظهر النص النهائي هنا جاهزاً للتعديل والنسخ..."
+                    aria-label="نص كتاب المباشرة النهائي"
+                    className={`min-h-[300px] flex-1 resize-y bg-transparent text-ink placeholder:text-ink-muted/55 focus:outline-none ${MAIN_TEXT_METRICS}`}
+                  />
+                </section>
+                <div className="no-print">
+                  <ElectronicBookButton
+                    variant="sectionFooter"
+                    onGetCopyPayload={() => {
+                      if (!mobOutputText.trim()) {
+                        const msg =
+                          'لا يوجد نص نهائي جاهز لكتاب المباشرة حالياً. يرجى إكمال البيانات والضغط على «إنشاء كتاب المباشرة» أولاً.';
+                        setMobError(msg);
+                        return { ok: false, reason: msg };
+                      }
+                      setMobError('');
+                      return { ok: true, text: mobOutputText };
+                    }}
+                  />
                 </div>
-
-                <textarea
-                  id="mobashara-output-area"
-                  dir="rtl"
-                  value={mobOutputText}
-                  onChange={(e) => setMobOutputText(e.target.value)}
-                  placeholder="أكمل البيانات ثم اضغط «إنشاء كتاب المباشرة» ليظهر النص النهائي هنا جاهزاً للتعديل والنسخ..."
-                  aria-label="نص كتاب المباشرة النهائي"
-                  className={`min-h-[300px] flex-1 resize-y bg-transparent text-ink placeholder:text-ink-muted/55 focus:outline-none ${MAIN_TEXT_METRICS}`}
-                />
-              </section>
+              </div>
             </div>
           ) : (
             <div className="grid grid-cols-1 gap-6 lg:grid-cols-2 lg:gap-8">
@@ -1790,46 +2453,63 @@ export function ThreeRectanglesWorkspace({
               </section>
 
               {/* الانفكاك Directly-Editable Output Rectangle */}
-              <section
-                aria-label="نص كتاب الانفكاك"
-                className="rect-surface-3d rect-frame-corrected flex min-h-[380px] flex-col overflow-hidden"
-              >
-                <div className="no-print flex items-center justify-between gap-3 border-b border-line bg-accent-soft px-6 py-4 sm:px-8">
-                  <div className="flex items-center gap-3.5">
-                    <span className="icon-badge flex h-11 w-11 items-center justify-center rounded-xl">
-                      <FileText className="h-6 w-6" strokeWidth={2.05} />
-                    </span>
-                    <h2 className="text-[21px] font-bold text-rock sm:text-[23px]">
-                      نص كتاب الانفكاك
-                    </h2>
+              <div className="flex flex-col gap-3">
+                <section
+                  aria-label="نص كتاب الانفكاك"
+                  className="rect-surface-3d rect-frame-corrected flex min-h-[380px] flex-1 flex-col overflow-hidden"
+                >
+                  <div className="no-print flex items-center justify-between gap-3 border-b border-line bg-accent-soft px-6 py-4 sm:px-8">
+                    <div className="flex items-center gap-3.5">
+                      <span className="icon-badge flex h-11 w-11 items-center justify-center rounded-xl">
+                        <FileText className="h-6 w-6" strokeWidth={2.05} />
+                      </span>
+                      <h2 className="text-[21px] font-bold text-rock sm:text-[23px]">
+                        نص كتاب الانفكاك
+                      </h2>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => handleCopy('infikak', infOutputText)}
+                      disabled={!infOutputText.trim()}
+                      title="نسخ كتاب الانفكاك"
+                      aria-label="نسخ كتاب الانفكاك"
+                      className="icon-btn-tactile flex h-12 w-12 items-center justify-center rounded-xl disabled:cursor-not-allowed disabled:opacity-30"
+                    >
+                      {copiedTarget === 'infikak' ? (
+                        <Check className="h-6 w-6 text-accent" strokeWidth={2.4} />
+                      ) : (
+                        <Copy className="h-6 w-6" strokeWidth={1.95} />
+                      )}
+                    </button>
                   </div>
 
-                  <button
-                    type="button"
-                    onClick={() => handleCopy('infikak', infOutputText)}
-                    disabled={!infOutputText.trim()}
-                    title="نسخ كتاب الانفكاك"
-                    aria-label="نسخ كتاب الانفكاك"
-                    className="icon-btn-tactile flex h-12 w-12 items-center justify-center rounded-xl disabled:cursor-not-allowed disabled:opacity-30"
-                  >
-                    {copiedTarget === 'infikak' ? (
-                      <Check className="h-6 w-6 text-accent" strokeWidth={2.4} />
-                    ) : (
-                      <Copy className="h-6 w-6" strokeWidth={1.95} />
-                    )}
-                  </button>
+                  <textarea
+                    id="infikak-output-area"
+                    dir="rtl"
+                    value={infOutputText}
+                    onChange={(e) => setInfOutputText(e.target.value)}
+                    placeholder="أكمل البيانات ثم اضغط «إنشاء كتاب الانفكاك» ليظهر النص النهائي هنا جاهزاً للتعديل والنسخ..."
+                    aria-label="نص كتاب الانفكاك النهائي"
+                    className={`min-h-[300px] flex-1 resize-y bg-transparent text-ink placeholder:text-ink-muted/55 focus:outline-none ${MAIN_TEXT_METRICS}`}
+                  />
+                </section>
+                <div className="no-print">
+                  <ElectronicBookButton
+                    variant="sectionFooter"
+                    onGetCopyPayload={() => {
+                      if (!infOutputText.trim()) {
+                        const msg =
+                          'لا يوجد نص نهائي جاهز لكتاب الانفكاك حالياً. يرجى إكمال البيانات والضغط على «إنشاء كتاب الانفكاك» أولاً.';
+                        setInfError(msg);
+                        return { ok: false, reason: msg };
+                      }
+                      setInfError('');
+                      return { ok: true, text: infOutputText };
+                    }}
+                  />
                 </div>
-
-                <textarea
-                  id="infikak-output-area"
-                  dir="rtl"
-                  value={infOutputText}
-                  onChange={(e) => setInfOutputText(e.target.value)}
-                  placeholder="أكمل البيانات ثم اضغط «إنشاء كتاب الانفكاك» ليظهر النص النهائي هنا جاهزاً للتعديل والنسخ..."
-                  aria-label="نص كتاب الانفكاك النهائي"
-                  className={`min-h-[300px] flex-1 resize-y bg-transparent text-ink placeholder:text-ink-muted/55 focus:outline-none ${MAIN_TEXT_METRICS}`}
-                />
-              </section>
+              </div>
             </div>
           )}
         </div>
@@ -1946,6 +2626,27 @@ export function ThreeRectanglesWorkspace({
               />
             </section>
           </div>
+
+          <div className="no-print grid grid-cols-1 gap-5 lg:grid-cols-2 lg:gap-8">
+            <div className="lg:col-start-2">
+              <ElectronicBookButton
+                variant="sectionFooter"
+                onGetCopyPayload={() => {
+                  const combined = [managersPositionText.trim(), staffPositionText.trim()]
+                    .filter(Boolean)
+                    .join('\n\n');
+                  if (!combined) {
+                    return {
+                      ok: false,
+                      reason:
+                        'لا يوجد نص موقف جاهز للنسخ حالياً. يرجى الضغط على «إنشاء الموقف» أولاً.',
+                    };
+                  }
+                  return { ok: true, text: combined };
+                }}
+              />
+            </div>
+          </div>
         </div>
       ) : (
         <>
@@ -1955,6 +2656,20 @@ export function ThreeRectanglesWorkspace({
               className="no-print rounded-2xl border-2 border-danger-ink/35 bg-danger-surface px-6 py-3.5 text-[16.5px] font-semibold leading-relaxed text-danger-ink"
             >
               {error}
+            </div>
+          )}
+
+          {assistantWarnings.length > 0 && (
+            <div
+              role="status"
+              className="no-print space-y-1.5 rounded-2xl border border-warn-line bg-warn-surface px-6 py-3.5 text-[15px] font-semibold text-warn-ink"
+            >
+              {assistantWarnings.map((w, idx) => (
+                <div key={idx} className="flex items-start gap-2.5">
+                  <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0" />
+                  <span>{w}</span>
+                </div>
+              ))}
             </div>
           )}
 
@@ -2103,6 +2818,24 @@ export function ThreeRectanglesWorkspace({
                 />
               </div>
             </section>
+
+            {/* Electronic book action directly beneath النص المصحح */}
+            <div className="no-print flex items-center lg:col-start-2 lg:row-start-2">
+              <ElectronicBookButton
+                variant="sectionFooter"
+                className="h-[60px]"
+                onGetCopyPayload={() => {
+                  if (!correctedText.trim()) {
+                    return {
+                      ok: false,
+                      reason:
+                        'لا يوجد نص نهائي مصحح جاهز للنسخ حالياً. يرجى إدخال النص وتنفيذ التصحيح أو الصياغة أولاً.',
+                    };
+                  }
+                  return { ok: true, text: correctedText };
+                }}
+              />
+            </div>
           </div>
 
           {/* Optional manual mode helper panel */}

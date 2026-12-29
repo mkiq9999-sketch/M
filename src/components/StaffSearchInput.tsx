@@ -24,6 +24,10 @@ interface StaffSearchInputProps {
   placeholder?: string;
   inputId?: string;
   ariaLabel?: string;
+  /** Compact single-line horizontal selected card matching empty search row height */
+  compactSelectedCard?: boolean;
+  /** Hide the inner clear-selection button (used when outer row provides delete) */
+  hideClearSelectionButton?: boolean;
 }
 
 function normalizeDigits(str: string): string {
@@ -39,6 +43,8 @@ export function StaffSearchInput({
   placeholder,
   inputId,
   ariaLabel,
+  compactSelectedCard = false,
+  hideClearSelectionButton = false,
 }: StaffSearchInputProps) {
   const [query, setQuery] = useState('');
   const [open, setOpen] = useState(false);
@@ -239,46 +245,83 @@ export function StaffSearchInput({
     <div ref={containerRef} className="relative space-y-2.5">
       {/* Selected Confirmed Single Staff Card */}
       {mode === 'single' && selectedSingle ? (
-        <div
-          data-testid="selected-staff-card"
-          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-accent bg-accent-soft px-4 py-3"
-        >
-          <div className="flex min-w-0 items-center gap-2.5">
-            <span className="icon-badge flex h-9 w-9 shrink-0 items-center justify-center rounded-lg">
-              <UserCheck className="h-5 w-5" />
-            </span>
-            <div className="min-w-0">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="text-[15.5px] font-bold text-rock">
-                  {selectedSingle.name}
+        compactSelectedCard ? (
+          <div
+            data-testid="selected-staff-card"
+            dir="rtl"
+            className="flex h-11 min-w-0 items-center justify-between gap-3 rounded-xl border border-accent bg-accent-soft px-3.5"
+          >
+            <div className="flex min-w-0 flex-1 items-center gap-3">
+              <span className="truncate text-[15px] font-bold text-rock">
+                {selectedSingle.name}
+              </span>
+              <span className="shrink-0 rounded-md border border-accent/40 bg-surface px-2 py-0.5 font-mono text-[12.5px] font-bold text-accent">
+                الرقم الوظيفي: {selectedSingle.employeeId || 'غير محدد'}
+              </span>
+              {selectedSingle.needsReview && (
+                <span className="inline-flex shrink-0 items-center gap-1 rounded-md border border-warn-line bg-warn-surface px-1.5 py-0.5 text-[11px] font-bold text-warn-ink">
+                  <AlertTriangle className="h-3 w-3" />
+                  مراجعة
                 </span>
-                <span className="rounded-md border border-accent/40 bg-surface px-2 py-0.5 font-mono text-[13px] font-bold text-accent">
-                  الرقم الوظيفي: {selectedSingle.employeeId || 'غير محدد'}
-                </span>
-                {selectedSingle.needsReview && (
-                  <span className="inline-flex items-center gap-1 rounded-md border border-warn-line bg-warn-surface px-2 py-0.5 text-[12px] font-bold text-warn-ink">
-                    <AlertTriangle className="h-3.5 w-3.5" />
-                    مراجعة الرقم المكرر
+              )}
+            </div>
+
+            {!hideClearSelectionButton && (
+              <button
+                type="button"
+                onClick={handleClearSingle}
+                aria-label="مسح اختيار المنتسب"
+                className="btn-secondary flex h-8 shrink-0 items-center gap-1 px-2.5 text-[12.5px] font-bold"
+              >
+                <X className="h-3.5 w-3.5" />
+                <span>مسح الاختيار</span>
+              </button>
+            )}
+          </div>
+        ) : (
+          <div
+            data-testid="selected-staff-card"
+            className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-accent bg-accent-soft px-4 py-3"
+          >
+            <div className="flex min-w-0 items-center gap-2.5">
+              <span className="icon-badge flex h-9 w-9 shrink-0 items-center justify-center rounded-lg">
+                <UserCheck className="h-5 w-5" />
+              </span>
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-[15.5px] font-bold text-rock">
+                    {selectedSingle.name}
                   </span>
-                )}
-              </div>
-              <div className="mt-0.5 flex items-center gap-1 text-[12.5px] font-semibold text-accent">
-                <CheckCircle2 className="h-3.5 w-3.5" />
-                <span>سجل موثق من قاعدة البيانات</span>
+                  <span className="rounded-md border border-accent/40 bg-surface px-2 py-0.5 font-mono text-[13px] font-bold text-accent">
+                    الرقم الوظيفي: {selectedSingle.employeeId || 'غير محدد'}
+                  </span>
+                  {selectedSingle.needsReview && (
+                    <span className="inline-flex items-center gap-1 rounded-md border border-warn-line bg-warn-surface px-2 py-0.5 text-[12px] font-bold text-warn-ink">
+                      <AlertTriangle className="h-3.5 w-3.5" />
+                      مراجعة الرقم المكرر
+                    </span>
+                  )}
+                </div>
+                <div className="mt-0.5 flex items-center gap-1 text-[12.5px] font-semibold text-accent">
+                  <CheckCircle2 className="h-3.5 w-3.5" />
+                  <span>سجل موثق من قاعدة البيانات</span>
+                </div>
               </div>
             </div>
-          </div>
 
-          <button
-            type="button"
-            onClick={handleClearSingle}
-            aria-label="مسح اختيار المنتسب"
-            className="btn-secondary flex h-9 shrink-0 items-center gap-1.5 px-3 text-[13.5px] font-bold"
-          >
-            <X className="h-4 w-4" />
-            <span>مسح الاختيار</span>
-          </button>
-        </div>
+            {!hideClearSelectionButton && (
+              <button
+                type="button"
+                onClick={handleClearSingle}
+                aria-label="مسح اختيار المنتسب"
+                className="btn-secondary flex h-9 shrink-0 items-center gap-1.5 px-3 text-[13.5px] font-bold"
+              >
+                <X className="h-4 w-4" />
+                <span>مسح الاختيار</span>
+              </button>
+            )}
+          </div>
+        )
       ) : (
         <div className="relative">
           <Search className="pointer-events-none absolute top-1/2 right-3.5 h-5 w-5 -translate-y-1/2 text-ink-muted" />
@@ -287,6 +330,10 @@ export function StaffSearchInput({
             id={inputId}
             type="text"
             role="combobox"
+            autoComplete="off"
+            autoCorrect="off"
+            autoCapitalize="off"
+            spellCheck={false}
             aria-label={ariaLabel || 'البحث عن منتسب بالاسم أو الرقم الوظيفي'}
             aria-expanded={showDropdown}
             aria-autocomplete="list"

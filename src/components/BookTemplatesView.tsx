@@ -48,6 +48,7 @@ import {
 } from '../lib/templateEngine';
 import { StaffSearchInput } from './StaffSearchInput';
 import { ClearDatePicker } from './ClearDatePicker';
+import { ElectronicBookButton } from './ElectronicBookButton';
 
 type SubView = 'catalog' | 'builder' | 'generator' | 'letters';
 type CatalogFilter = 'all' | 'favorites' | 'recent' | string;
@@ -1494,50 +1495,67 @@ export function BookTemplatesView({
             </button>
           </section>
 
-          {/* Output Directly-Editable Area */}
-          <section className="rect-surface-3d rect-frame-corrected flex min-h-[420px] flex-col overflow-hidden">
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line bg-accent-soft px-5 py-4">
-              <h3 className="text-[19px] font-bold text-rock">الكتاب النهائي (قابل للتعديل المباشر)</h3>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  disabled={!outputText.trim()}
-                  onClick={() => triggerCopy('gen_out', outputText)}
-                  className="btn-secondary flex h-10 items-center gap-1.5 px-3.5 text-[14px] font-bold disabled:opacity-40"
-                >
-                  {copiedId === 'gen_out' ? (
-                    <Check className="h-4 w-4 text-accent" />
-                  ) : (
-                    <Copy className="h-4 w-4" />
-                  )}
-                  <span>{copiedId === 'gen_out' ? 'تم النسخ' : 'نسخ'}</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={!outputText.trim() || savingLetter}
-                  onClick={handleSaveOutputToLog}
-                  className="primary-action flex h-10 items-center gap-1.5 px-4 text-[14px] font-bold disabled:opacity-40"
-                >
-                  <Save className="h-4 w-4" />
-                  <span>{savingLetter ? 'جارٍ الحفظ...' : 'حفظ في السجل'}</span>
-                </button>
+          {/* Output Directly-Editable Area + Electronic Book button */}
+          <div className="flex flex-col gap-3">
+            <section className="rect-surface-3d rect-frame-corrected flex min-h-[420px] flex-1 flex-col overflow-hidden">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line bg-accent-soft px-5 py-4">
+                <h3 className="text-[19px] font-bold text-rock">الكتاب النهائي (قابل للتعديل المباشر)</h3>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={!outputText.trim()}
+                    onClick={() => triggerCopy('gen_out', outputText)}
+                    className="btn-secondary flex h-10 items-center gap-1.5 px-3.5 text-[14px] font-bold disabled:opacity-40"
+                  >
+                    {copiedId === 'gen_out' ? (
+                      <Check className="h-4 w-4 text-accent" />
+                    ) : (
+                      <Copy className="h-4 w-4" />
+                    )}
+                    <span>{copiedId === 'gen_out' ? 'تم النسخ' : 'نسخ'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!outputText.trim() || savingLetter}
+                    onClick={handleSaveOutputToLog}
+                    className="primary-action flex h-10 items-center gap-1.5 px-4 text-[14px] font-bold disabled:opacity-40"
+                  >
+                    <Save className="h-4 w-4" />
+                    <span>{savingLetter ? 'جارٍ الحفظ...' : 'حفظ في السجل'}</span>
+                  </button>
+                </div>
               </div>
+
+              {letterSavedBanner && (
+                <div className="border-b border-line bg-accent-soft/60 px-5 py-2 text-[14px] font-bold text-accent">
+                  ✓ تم حفظ الكتاب في «سجل الكتب المنشأة» المستقل.
+                </div>
+              )}
+
+              <textarea
+                dir="rtl"
+                value={outputText}
+                onChange={(e) => setOutputText(e.target.value)}
+                placeholder="عبّئ الحقول واضغط «إنشاء نص الكتاب» ليظهر النص النهائي هنا جاهزاً للتعديل والنسخ..."
+                className="min-h-[340px] flex-1 resize-y bg-transparent p-6 text-[18.5px] leading-[1.9] text-ink focus:outline-none"
+              />
+            </section>
+            <div className="no-print">
+              <ElectronicBookButton
+                variant="sectionFooter"
+                onGetCopyPayload={() => {
+                  if (!outputText.trim()) {
+                    return {
+                      ok: false,
+                      reason:
+                        'لا يوجد نص نهائي جاهز للنسخ حالياً. يرجى تعبئة الحقول والضغط على «إنشاء نص الكتاب» أولاً.',
+                    };
+                  }
+                  return { ok: true, text: outputText };
+                }}
+              />
             </div>
-
-            {letterSavedBanner && (
-              <div className="border-b border-line bg-accent-soft/60 px-5 py-2 text-[14px] font-bold text-accent">
-                ✓ تم حفظ الكتاب في «سجل الكتب المنشأة» المستقل.
-              </div>
-            )}
-
-            <textarea
-              dir="rtl"
-              value={outputText}
-              onChange={(e) => setOutputText(e.target.value)}
-              placeholder="عبّئ الحقول واضغط «إنشاء نص الكتاب» ليظهر النص النهائي هنا جاهزاً للتعديل والنسخ..."
-              className="min-h-[340px] flex-1 resize-y bg-transparent p-6 text-[18.5px] leading-[1.9] text-ink focus:outline-none"
-            />
-          </section>
+          </div>
         </div>
       </div>
     );

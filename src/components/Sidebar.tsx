@@ -9,6 +9,7 @@ import {
 } from 'lucide-react';
 import type { ActiveView } from '../types';
 import { AnalogClock } from './AnalogClock';
+import { ElectronicBookButton } from './ElectronicBookButton';
 
 interface SidebarProps {
   activeView: ActiveView;
@@ -139,6 +140,10 @@ export function Sidebar({
               </button>
             );
           })}
+
+          <div className="mt-2 border-t border-line/70 pt-2.5">
+            <ElectronicBookButton variant="sidebar" onNavigateExternal={onClose} />
+          </div>
         </nav>
 
         {/* Footer */}

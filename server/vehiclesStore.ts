@@ -1,42 +1,20 @@
 import crypto from 'crypto';
-import fs from 'fs';
-import path from 'path';
 import type { VehicleRecord } from '../src/types.ts';
+import { getDb, withTransaction } from './db.ts';
+import { LEGACY_OWNER_SENTINEL, resolveEffectiveOwnerId } from './permissions.ts';
+import { DEFAULT_VEHICLES } from '../src/data/defaultVehicles.ts';
 
-const DEFAULT_DATA_DIR = path.resolve(process.cwd(), 'data');
-
-function resolveSafeDataPath(envValue: string | undefined, fallbackFile: string): string {
-  if (!envValue || !envValue.trim()) {
-    return path.join(DEFAULT_DATA_DIR, fallbackFile);
-  }
-  const candidate = path.resolve(envValue.trim());
-  const cwd = path.resolve(process.cwd());
-  if (candidate.startsWith(cwd + path.sep)) {
-    return candidate;
-  }
-  return path.join(DEFAULT_DATA_DIR, fallbackFile);
-}
-
-const VEHICLES_FILE = resolveSafeDataPath(
-  process.env.VEHICLES_STORE_PATH,
-  'vehicles.json',
-);
-
-function ensureDir(filePath: string): void {
-  const dir = path.dirname(filePath);
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  }
-}
-
-function atomicWriteJson(filePath: string, data: unknown): void {
-  ensureDir(filePath);
-  const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}`;
-  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), {
-    encoding: 'utf-8',
-    mode: 0o600,
-  });
-  fs.renameSync(tmpPath, filePath);
+function withPrivateVehicleDefaults(item: VehicleRecord): VehicleRecord {
+  const ownerId = resolveEffectiveOwnerId(item);
+  return {
+    ...item,
+    ownerId,
+    createdBy: item.createdBy || ownerId,
+    visibility: item.visibility === 'shared' ? 'shared' : 'private',
+    sharedWith: Array.isArray(item.sharedWith)
+      ? item.sharedWith.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+      : [],
+  };
 }
 
 export function normalizeVehiclePlate(raw: string): string {
@@ -53,27 +31,47 @@ export function normalizeVehiclePlate(raw: string): string {
 }
 
 /**
- * Loads the central section vehicles registry.
- * Starts completely empty ([]) — never seeds fake or experimental vehicle data.
+ * Loads the vehicles registry from SQLite (lazily initialized so pure unit tests never touch disk).
+ * Seeds the 22 official department vehicles once when the registry has never been initialized.
  */
 export function loadVehicles(): VehicleRecord[] {
   try {
-    if (!fs.existsSync(VEHICLES_FILE)) {
-      return [];
+    const db = getDb();
+    const seededMeta = db
+      .prepare(`SELECT value FROM meta WHERE key = 'vehicles_seeded'`)
+      .get() as { value?: string } | undefined;
+
+    const rows = db
+      .prepare(`SELECT data_json FROM vehicles ORDER BY sort_order ASC`)
+      .all() as unknown as Array<{ data_json: string }>;
+
+    if (rows.length === 0 && !seededMeta) {
+      const seeded = DEFAULT_VEHICLES.map((v) => ({
+        ...v,
+        sharedWith: [...(v.sharedWith ?? [])],
+      }));
+      saveVehicles(seeded);
+      return seeded;
     }
-    const raw = fs.readFileSync(VEHICLES_FILE, 'utf-8');
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    return parsed.filter(
-      (item): item is VehicleRecord =>
-        Boolean(
+
+    const valid: VehicleRecord[] = [];
+    for (const r of rows) {
+      try {
+        const item = JSON.parse(r.data_json) as VehicleRecord;
+        if (
           item &&
-            typeof item === 'object' &&
-            typeof item.id === 'string' &&
-            typeof item.plateNumber === 'string' &&
-            typeof item.vehicleType === 'string',
-        ),
-    );
+          typeof item === 'object' &&
+          typeof item.id === 'string' &&
+          typeof item.plateNumber === 'string' &&
+          typeof item.vehicleType === 'string'
+        ) {
+          valid.push(withPrivateVehicleDefaults(item));
+        }
+      } catch {
+        // Skip malformed row safely
+      }
+    }
+    return valid;
   } catch (err) {
     console.error(
       '[vehiclesStore] Failed to load vehicles:',
@@ -84,7 +82,46 @@ export function loadVehicles(): VehicleRecord[] {
 }
 
 export function saveVehicles(records: VehicleRecord[]): void {
-  atomicWriteJson(VEHICLES_FILE, records.slice(0, 1000));
+  const normalized = records.slice(0, 1000).map(withPrivateVehicleDefaults);
+  withTransaction((db) => {
+    db.exec('DELETE FROM vehicles;');
+    const insert = db.prepare(
+      `INSERT INTO vehicles
+         (id, sort_order, data_json, owner_id, plate_norm, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    );
+    normalized.forEach((v, idx) => {
+      insert.run(
+        v.id,
+        idx,
+        JSON.stringify(v),
+        resolveEffectiveOwnerId(v),
+        normalizeVehiclePlate(v.plateNumber),
+        v.createdAt || new Date().toISOString(),
+        v.updatedAt || new Date().toISOString(),
+      );
+    });
+    db.prepare(
+      `INSERT OR REPLACE INTO meta (key, value, updated_at)
+       VALUES ('vehicles_seeded', '1', ?)`,
+    ).run(new Date().toISOString());
+  });
+}
+
+export function claimLegacyVehicles(ownerId: string): number {
+  const vehicles = loadVehicles();
+  let claimed = 0;
+  const next = vehicles.map((v) => {
+    if (resolveEffectiveOwnerId(v) === LEGACY_OWNER_SENTINEL) {
+      claimed++;
+      return { ...v, ownerId, createdBy: ownerId };
+    }
+    return v;
+  });
+  if (claimed > 0) {
+    saveVehicles(next);
+  }
+  return claimed;
 }
 
 export function createVehicleId(): string {

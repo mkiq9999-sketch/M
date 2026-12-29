@@ -20,6 +20,22 @@ import {
   proofreadFreeTextField,
   proofreadGeneratedLetter,
 } from './arabicProofreader.ts';
+import {
+  arabicWordsToNumber,
+  buildInlineCurrencyWords,
+  formatMoneyDigits,
+  formatUnifiedFinancialAmount,
+  integerToArabicWords,
+  normalizeNumericInput,
+  numberToArabicCurrencyWords,
+} from './financialAmounts.ts';
+
+export {
+  formatMoneyDigits,
+  integerToArabicWords,
+  normalizeNumericInput,
+  numberToArabicCurrencyWords,
+};
 
 export const FIELD_TYPE_LABELS: Record<TemplateFieldType, string> = {
   short_text: 'نص قصير',
@@ -34,182 +50,6 @@ export const FIELD_TYPE_LABELS: Record<TemplateFieldType, string> = {
   line_items: 'إضافة عناصر أو مبالغ متعددة',
   attachments: 'إرفاق مستندات عند الحاجة',
 };
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Arabic Number to Words (Tafqeet) for Iraqi Financial Accuracy
-// ─────────────────────────────────────────────────────────────────────────────
-
-const ONES = [
-  '',
-  'واحد',
-  'اثنان',
-  'ثلاثة',
-  'أربعة',
-  'خمسة',
-  'ستة',
-  'سبعة',
-  'ثمانية',
-  'تسعة',
-];
-
-const TEENS = [
-  'عشرة',
-  'أحد عشر',
-  'اثنا عشر',
-  'ثلاثة عشر',
-  'أربعة عشر',
-  'خمسة عشر',
-  'ستة عشر',
-  'سبعة عشر',
-  'ثمانية عشر',
-  'تسعة عشر',
-];
-
-const TENS = [
-  '',
-  'عشرة',
-  'عشرون',
-  'ثلاثون',
-  'أربعون',
-  'خمسون',
-  'ستون',
-  'سبعون',
-  'ثانون',
-  'تسعون',
-];
-
-// Fix typo cleanly: 80 in Arabic is ثمانون
-TENS[8] = 'ثمانون';
-
-const HUNDREDS = [
-  '',
-  'مائة',
-  'مائتان',
-  'ثلاثمائة',
-  'أربعمائة',
-  'خمسمائة',
-  'ستمائة',
-  'سبعمائة',
-  'ثمانمائة',
-  'تسعمائة',
-];
-
-function underThousandToArabic(n: number): string {
-  const num = Math.floor(n);
-  if (num <= 0) return '';
-  const h = Math.floor(num / 100);
-  const rem = num % 100;
-  const parts: string[] = [];
-
-  if (h > 0 && HUNDREDS[h]) {
-    parts.push(HUNDREDS[h]);
-  }
-
-  if (rem > 0) {
-    if (rem < 10) {
-      parts.push(ONES[rem]);
-    } else if (rem < 20) {
-      parts.push(TEENS[rem - 10]);
-    } else {
-      const o = rem % 10;
-      const t = Math.floor(rem / 10);
-      if (o > 0) {
-        parts.push(`${ONES[o]} و${TENS[t]}`);
-      } else {
-        parts.push(TENS[t]);
-      }
-    }
-  }
-
-  return parts.join(' و');
-}
-
-function scaleGroupToArabic(
-  val: number,
-  singular: string,
-  dual: string,
-  plural: string,
-): string {
-  if (val === 0) return '';
-  if (val === 1) return singular;
-  if (val === 2) return dual;
-  const words = underThousandToArabic(val);
-  const lastTwo = val % 100;
-  if (lastTwo >= 3 && lastTwo <= 10) {
-    return `${words} ${plural}`;
-  }
-  return `${words} ${singular}`;
-}
-
-export function integerToArabicWords(rawInt: number): string {
-  if (!Number.isFinite(rawInt) || rawInt < 0) return '';
-  const n = Math.floor(rawInt);
-  if (n === 0) return 'صفر';
-  if (n > 999_999_999_999) {
-    return String(n);
-  }
-
-  const billions = Math.floor(n / 1_000_000_000);
-  const millions = Math.floor((n % 1_000_000_000) / 1_000_000);
-  const thousands = Math.floor((n % 1_000_000) / 1_000);
-  const rest = n % 1_000;
-
-  const segments: string[] = [];
-  if (billions > 0) {
-    segments.push(scaleGroupToArabic(billions, 'مليار', 'ملياران', 'مليارات'));
-  }
-  if (millions > 0) {
-    segments.push(scaleGroupToArabic(millions, 'مليون', 'مليونان', 'ملايين'));
-  }
-  if (thousands > 0) {
-    segments.push(scaleGroupToArabic(thousands, 'ألف', 'ألفان', 'آلاف'));
-  }
-  if (rest > 0) {
-    segments.push(underThousandToArabic(rest));
-  }
-
-  return segments.join(' و');
-}
-
-export function normalizeNumericInput(raw: string): string {
-  return String(raw || '')
-    .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
-    .replace(/[٬,\s]/g, '')
-    .trim();
-}
-
-export function numberToArabicCurrencyWords(
-  rawAmount: string | number,
-  currencyUnit = 'دينار عراقي',
-): string {
-  const cleaned =
-    typeof rawAmount === 'number'
-      ? String(rawAmount)
-      : normalizeNumericInput(rawAmount);
-  if (!cleaned || !/^\d+(?:\.\d{1,3})?$/.test(cleaned)) return '';
-  const num = Number(cleaned);
-  if (!Number.isFinite(num) || num < 0) return '';
-
-  const intPart = Math.floor(num);
-  const fracStr = cleaned.includes('.') ? cleaned.split('.')[1] : '';
-  const words = integerToArabicWords(intPart);
-  if (!words) return '';
-
-  if (fracStr && Number(fracStr) > 0) {
-    const fils = Number(fracStr.padEnd(3, '0').slice(0, 3));
-    const filsWords = integerToArabicWords(fils);
-    return `فقط ${words} ${currencyUnit} و${filsWords} فلساً لا غير`;
-  }
-  return `فقط ${words} ${currencyUnit} لا غير`;
-}
-
-export function formatMoneyDigits(rawAmount: string): string {
-  const cleaned = normalizeNumericInput(rawAmount);
-  if (!cleaned || !/^\d+(?:\.\d+)?$/.test(cleaned)) return rawAmount.trim();
-  const [intStr, decStr] = cleaned.split('.');
-  const formattedInt = Number(intStr).toLocaleString('en-US');
-  return decStr ? `${formattedInt}.${decStr}` : formattedInt;
-}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Staff formatting strictly from approved DB
@@ -668,22 +508,28 @@ export function renderDynamicTemplate(params: {
       }
       const unit = cVal.currencyUnit || 'دينار عراقي';
       const expectedWords = numberToArabicCurrencyWords(cleanAmt, unit);
+      const inlineWords = buildInlineCurrencyWords(cleanAmt, unit);
       const userWords = (cVal.words || '').trim();
-      if (userWords && normAr(userWords) !== normAr(expectedWords)) {
+      const numericVal = Number(cleanAmt);
+      const userWordsNumeric = userWords ? arabicWordsToNumber(userWords) : numericVal;
+      if (
+        userWords &&
+        (userWordsNumeric === null || Math.abs(userWordsNumeric - numericVal) >= 0.0005)
+      ) {
         errors.push({
           key: field.key,
           label: field.label,
-          message: `المبلغ كتابةً في «${field.label}» لا يطابق المبلغ الرقمي (${formatMoneyDigits(cleanAmt)} = ${expectedWords}).`,
+          message: `المبلغ كتابةً في «${field.label}» لا يطابق المبلغ الرقمي (${formatMoneyDigits(cleanAmt)} = ${inlineWords}).`,
         });
         continue;
       }
-      const finalWords = userWords || expectedWords;
       const digitsFormatted = formatMoneyDigits(cleanAmt);
-      const combinedMoney = `${digitsFormatted} دينار (${finalWords})`;
+      const combinedMoney = formatUnifiedFinancialAmount(cleanAmt, unit);
+      const wordsOut = userWords || expectedWords;
       replacements[field.key] = combinedMoney;
       replacements[`${field.key}_digits`] = digitsFormatted;
-      replacements[`${field.key}_words`] = finalWords;
-      protectedTokens.push(combinedMoney, digitsFormatted, finalWords);
+      replacements[`${field.key}_words`] = wordsOut;
+      protectedTokens.push(combinedMoney, digitsFormatted, inlineWords, wordsOut);
     } else if (field.type === 'line_items') {
       const rows = (Array.isArray(rawVal) ? rawVal : []) as LineItemFieldRow[];
       const validRows = rows.filter((r) => r.description.trim() || r.amount.trim());
@@ -712,22 +558,24 @@ export function renderDynamicTemplate(params: {
           });
           continue;
         }
-        const rowSum = qty * amt;
+        const rowSum = Math.round(qty * amt * 1000) / 1000;
         total += rowSum;
-        const rowSumFormatted = formatMoneyDigits(String(rowSum));
+        const rowUnified = formatUnifiedFinancialAmount(String(rowSum), 'دينار');
         const cleanDesc = proofreadFreeTextField(row.description.trim(), protectedTokens, true);
-        protectedTokens.push(String(qty), rowSumFormatted);
+        protectedTokens.push(String(qty), rowUnified);
         formattedLines.push(
-          `${i + 1}- ${cleanDesc} — العدد (${qty}) — المبلغ (${rowSumFormatted} دينار)`,
+          `${i + 1}- ${cleanDesc} — العدد (${qty}) — المبلغ ${rowUnified}`,
         );
       }
       const totalStr = String(Math.round(total * 1000) / 1000);
       const totalFormatted = formatMoneyDigits(totalStr);
       const totalWords = numberToArabicCurrencyWords(totalStr);
+      const totalUnified = formatUnifiedFinancialAmount(totalStr, 'دينار عراقي');
       replacements[field.key] = formattedLines.join('\n');
-      replacements[`${field.key}_total`] = totalFormatted;
+      replacements[`${field.key}_total`] = totalUnified || totalFormatted;
       replacements[`${field.key}_total_words`] = totalWords;
       protectedTokens.push(totalFormatted, totalWords);
+      if (totalUnified) protectedTokens.push(totalUnified);
     } else if (field.type === 'attachments') {
       const files = (Array.isArray(rawVal) ? rawVal : []) as AttachmentFieldItem[];
       files.forEach((f) => {
@@ -800,11 +648,14 @@ export function renderDynamicTemplate(params: {
 
   // Unified proofreading & sensitive-data safety verification after merging all fields
   const verifiedOutput = proofreadGeneratedLetter(rendered, protectedTokens, false);
+  const allWarnings = Array.from(
+    new Set([...warnings, ...verifiedOutput.warnings]),
+  );
 
   return {
     valid: true,
     errors: [],
-    warnings,
+    warnings: allWarnings,
     renderedText: verifiedOutput.text,
     staffNames: Array.from(new Set(collectedStaffNames)),
     letterNumber: detectedLetterNumber,

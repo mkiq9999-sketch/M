@@ -13,6 +13,8 @@ interface HeaderProps {
 
 const VIEW_TITLES: Record<ActiveView, string> = {
   compose: 'مساحة العمل والمحادثة الإدارية',
+  leaves: 'قسم الإجازات',
+  outgoingAction: 'قسم عمل صادر',
   bookTemplates: 'قوالب الكتب الديناميكية',
   staff: 'إدارة البيانات (المنتسبون والمراجع وعجلات القسم)',
   memory: 'الذاكرة الذكية',
