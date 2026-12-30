@@ -38,6 +38,7 @@ import {
   type QuickActionId,
   type StaffSelectionValue,
   type VehicleRecord,
+  type WorkspaceTask,
 } from '../types';
 import { buildManualPrompt, parseManualPastedResponse } from '../lib/manualPrompt';
 import {
@@ -65,7 +66,6 @@ import {
   searchRegisteredVehiclesByPlate,
 } from '../lib/dispatchBuilder';
 import { normAr } from '../lib/retrieval';
-import { DEFAULT_VEHICLES } from '../data/defaultVehicles';
 import { StaffSearchInput } from './StaffSearchInput';
 import { ClearDatePicker } from './ClearDatePicker';
 import { LeavesView } from './LeavesView';
@@ -89,6 +89,8 @@ interface ThreeRectanglesWorkspaceProps {
   authHeaders?: (withJson?: boolean) => Record<string, string>;
   onRecordHistory?: (entry: Omit<HistoryRecord, 'id' | 'timestamp'>) => void;
   onOpenVehiclesManager?: () => void;
+  workspaceTask?: WorkspaceTask;
+  onSelectWorkspaceTask?: (task: WorkspaceTask) => void;
   onOriginalChange: (val: string) => void;
   onCorrectedChange: (val: string) => void;
   onSummaryChange: (val: string) => void;
@@ -107,14 +109,6 @@ type CopyTarget =
   | 'mobashara'
   | 'infikak'
   | 'dispatch';
-type WorkspaceTask =
-  | 'assistant'
-  | 'daily_position'
-  | 'leaves'
-  | 'mobashara'
-  | 'dispatch'
-  | 'outgoing_action'
-  | 'endorsements';
 
 const MAIN_TEXT_METRICS =
   'w-full px-6 pb-7 pt-4 sm:px-8 sm:pb-8 sm:pt-5 text-[20px] sm:text-[21.5px] leading-[1.9] font-normal tracking-normal break-words whitespace-pre-wrap';
@@ -144,6 +138,8 @@ export function ThreeRectanglesWorkspace({
   authHeaders,
   onRecordHistory,
   onOpenVehiclesManager,
+  workspaceTask: controlledWorkspaceTask,
+  onSelectWorkspaceTask,
   onOriginalChange,
   onCorrectedChange,
   onSummaryChange,
@@ -151,12 +147,53 @@ export function ThreeRectanglesWorkspace({
   onManualApply,
   onClear,
 }: ThreeRectanglesWorkspaceProps) {
-  const [workspaceTask, setWorkspaceTask] = useState<WorkspaceTask>('assistant');
+  const [internalWorkspaceTask, setInternalWorkspaceTask] =
+    useState<WorkspaceTask>('assistant');
+  const workspaceTask = controlledWorkspaceTask ?? internalWorkspaceTask;
+  function setWorkspaceTask(task: WorkspaceTask) {
+    setInternalWorkspaceTask(task);
+    onSelectWorkspaceTask?.(task);
+  }
   const [copiedTarget, setCopiedTarget] = useState<CopyTarget | null>(null);
   const [toastVisible, setToastVisible] = useState(false);
   const [manualPromptText, setManualPromptText] = useState('');
   const [manualPasteText, setManualPasteText] = useState('');
+  const [learningSaveState, setLearningSaveState] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
+  const lastSuggestedRef = useRef<string>('');
+  const prevLoadingRef = useRef<boolean>(false);
   const toastTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (prevLoadingRef.current && !loading && correctedText.trim()) {
+      lastSuggestedRef.current = correctedText;
+      setLearningSaveState('idle');
+    }
+    prevLoadingRef.current = loading;
+  }, [loading, correctedText]);
+
+  const handleApproveForLearning = async () => {
+    const approved = correctedText.trim();
+    if (!approved || !authHeaders) return;
+    setLearningSaveState('saving');
+    try {
+      const res = await fetch('/api/learning/cases', {
+        method: 'POST',
+        headers: authHeaders(true),
+        body: JSON.stringify({
+          taskType: workspaceTask === 'assistant' ? 'fix' : workspaceTask,
+          originalText: originalText.trim() || lastSuggestedRef.current || approved,
+          suggestedText: lastSuggestedRef.current || originalText.trim() || approved,
+          approvedText: approved,
+        }),
+      });
+      if (!res.ok) throw new Error('failed');
+      setLearningSaveState('saved');
+      window.setTimeout(() => setLearningSaveState('idle'), 2600);
+    } catch {
+      setLearningSaveState('error');
+      window.setTimeout(() => setLearningSaveState('idle'), 2600);
+    }
+  };
 
   const staffEntries = useMemo(() => parseStaffList(rawNames), [rawNames]);
 
@@ -225,8 +262,12 @@ export function ThreeRectanglesWorkspace({
   const [plateFocused, setPlateFocused] = useState(false);
   const [dispVehicleDropdownOpen, setDispVehicleDropdownOpen] = useState(false);
   const [dispVehicleTypeDropdownOpen, setDispVehicleTypeDropdownOpen] = useState(false);
+  const [vehiclePlateActiveIdx, setVehiclePlateActiveIdx] = useState(0);
+  const [vehicleTypeActiveIdx, setVehicleTypeActiveIdx] = useState(0);
   const vehicleComboRef = useRef<HTMLDivElement | null>(null);
   const vehicleTypeComboRef = useRef<HTMLDivElement | null>(null);
+  const vehiclePlateOptionRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const vehicleTypeOptionRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const [dispOutputText, setDispOutputText] = useState('');
   const [dispErrors, setDispErrors] = useState<string[]>([]);
   const [dispWarnings, setDispWarnings] = useState<string[]>([]);
@@ -287,7 +328,7 @@ export function ThreeRectanglesWorkspace({
   }
 
   useEffect(() => {
-    function handleDocMouseDown(e: MouseEvent) {
+    function handleDocPointerDown(e: PointerEvent) {
       const target = e.target as Node;
       if (govBoxRef.current && !govBoxRef.current.contains(target)) {
         setGovDropdownOpen(false);
@@ -303,9 +344,9 @@ export function ThreeRectanglesWorkspace({
         setDispVehicleTypeDropdownOpen(false);
       }
     }
-    document.addEventListener('mousedown', handleDocMouseDown);
+    document.addEventListener('pointerdown', handleDocPointerDown);
     return () => {
-      document.removeEventListener('mousedown', handleDocMouseDown);
+      document.removeEventListener('pointerdown', handleDocPointerDown);
     };
   }, []);
 
@@ -337,17 +378,11 @@ export function ThreeRectanglesWorkspace({
     [dispDateIso, dispDurationInput],
   );
 
-  // Merge server-registered vehicles with the 22 official department vehicles so Dispatch always lists them
+  // Use the authoritative SQLite-backed vehicles registry directly (edits/deletions reflect immediately everywhere)
   const availableVehicles = useMemo<VehicleRecord[]>(() => {
     const seen = new Set<string>();
     const out: VehicleRecord[] = [];
     for (const v of vehicles) {
-      const key = normalizePlateToken(v.plateNumber);
-      if (!key || seen.has(key)) continue;
-      seen.add(key);
-      out.push(v);
-    }
-    for (const v of DEFAULT_VEHICLES) {
       const key = normalizePlateToken(v.plateNumber);
       if (!key || seen.has(key)) continue;
       seen.add(key);
@@ -365,6 +400,42 @@ export function ThreeRectanglesWorkspace({
     () => searchRegisteredVehiclesByPlate(dispVehiclePlate, availableVehicles, 50),
     [dispVehiclePlate, availableVehicles],
   );
+
+  const typeSuggestions = useMemo(
+    () => searchRegisteredVehiclesByPlate(dispVehicleType, availableVehicles, 50),
+    [dispVehicleType, availableVehicles],
+  );
+
+  const visiblePlateOptions = dispVehiclePlate.trim()
+    ? plateSuggestions
+    : availableVehicles;
+  const visibleTypeOptions = dispVehicleType.trim()
+    ? typeSuggestions
+    : availableVehicles;
+
+  useEffect(() => {
+    setVehiclePlateActiveIdx(0);
+  }, [dispVehiclePlate, visiblePlateOptions.length]);
+
+  useEffect(() => {
+    setVehicleTypeActiveIdx(0);
+  }, [dispVehicleType, visibleTypeOptions.length]);
+
+  useEffect(() => {
+    if (!(dispVehicleDropdownOpen || plateFocused) || visiblePlateOptions.length === 0) return;
+    const node = vehiclePlateOptionRefs.current[vehiclePlateActiveIdx];
+    if (node && typeof node.scrollIntoView === 'function') {
+      node.scrollIntoView({ block: 'nearest' });
+    }
+  }, [vehiclePlateActiveIdx, dispVehicleDropdownOpen, plateFocused, visiblePlateOptions.length]);
+
+  useEffect(() => {
+    if (!dispVehicleTypeDropdownOpen || visibleTypeOptions.length === 0) return;
+    const node = vehicleTypeOptionRefs.current[vehicleTypeActiveIdx];
+    if (node && typeof node.scrollIntoView === 'function') {
+      node.scrollIntoView({ block: 'nearest' });
+    }
+  }, [vehicleTypeActiveIdx, dispVehicleTypeDropdownOpen, visibleTypeOptions.length]);
 
   const effectiveDispatchGovernorates = useMemo<string[]>(() => {
     if (dispGovernorates.length > 0) {
@@ -435,6 +506,22 @@ export function ThreeRectanglesWorkspace({
     if (!dispDateIso) setDispDateIso(baghdadToday.isoDate);
     setDispErrors([]);
   }
+
+  useEffect(() => {
+    if (workspaceTask === 'daily_position') {
+      setSelectedPositionIso((prev) => prev || baghdadToday.isoDate);
+    } else if (workspaceTask === 'mobashara') {
+      setMobLetterDate((prev) => prev || baghdadToday.isoDate);
+      setMobResumptionDate((prev) => prev || baghdadToday.isoDate);
+      setInfLetterDate((prev) => prev || baghdadToday.isoDate);
+      setInfDate((prev) => prev || baghdadToday.isoDate);
+      setMobError('');
+      setInfError('');
+    } else if (workspaceTask === 'dispatch') {
+      setDispDateIso((prev) => prev || baghdadToday.isoDate);
+      setDispErrors([]);
+    }
+  }, [workspaceTask, baghdadToday.isoDate]);
 
   function handleGenerateDailyPosition() {
     const parsed = parseIsoCalendarDate(selectedPositionIso);
@@ -720,6 +807,8 @@ export function ThreeRectanglesWorkspace({
     setPlateFocused(false);
     setDispVehicleDropdownOpen(false);
     setDispVehicleTypeDropdownOpen(false);
+    setVehiclePlateActiveIdx(0);
+    setVehicleTypeActiveIdx(0);
     if (dispErrors.length > 0) setDispErrors([]);
   }
 
@@ -952,24 +1041,26 @@ export function ThreeRectanglesWorkspace({
 
   return (
     <div className="flex w-full flex-col gap-6 sm:gap-7">
-      {/* Task Mode Switcher: AI Workspace vs Independent «الموقف اليومي» vs «المباشرات» vs «الإيفادات» */}
-      <div className="no-print flex flex-wrap items-center justify-between gap-3">
+      {/* Task Mode Switcher: clean segmented tab bar */}
+      <div className="no-print flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
         <div
           role="tablist"
           aria-label="خيارات المهام"
-          className="flex flex-wrap items-center gap-2.5"
+          className="no-scrollbar flex items-center gap-1 overflow-x-auto rounded-xl border border-line bg-surface-muted p-1"
         >
           <button
             type="button"
             role="tab"
             aria-selected={workspaceTask === 'assistant'}
             onClick={() => setWorkspaceTask('assistant')}
-            className={`flex h-11 items-center gap-2.5 px-5 text-[15.5px] font-bold ${
-              workspaceTask === 'assistant' ? 'primary-action' : 'btn-secondary'
+            className={`flex h-10 shrink-0 items-center gap-2 whitespace-nowrap rounded-lg px-3.5 text-[14px] font-bold transition-colors ${
+              workspaceTask === 'assistant'
+                ? 'bg-surface text-accent shadow-xs'
+                : 'text-ink-muted hover:text-rock'
             }`}
           >
-            <Sparkles className="h-5 w-5" strokeWidth={2.1} />
-            <span>التصحيح وصياغة الكتب</span>
+            <Sparkles className="h-5 w-5 shrink-0" strokeWidth={2.35} />
+            <span>المساعد والكتابة</span>
           </button>
 
           <button
@@ -977,11 +1068,13 @@ export function ThreeRectanglesWorkspace({
             role="tab"
             aria-selected={workspaceTask === 'daily_position'}
             onClick={handleOpenDailyPositionTask}
-            className={`flex h-11 items-center gap-2.5 px-5 text-[15.5px] font-bold ${
-              workspaceTask === 'daily_position' ? 'primary-action' : 'btn-secondary'
+            className={`flex h-10 shrink-0 items-center gap-2 whitespace-nowrap rounded-lg px-3.5 text-[14px] font-bold transition-colors ${
+              workspaceTask === 'daily_position'
+                ? 'bg-surface text-accent shadow-xs'
+                : 'text-ink-muted hover:text-rock'
             }`}
           >
-            <CalendarDays className="h-5 w-5" strokeWidth={2.1} />
+            <CalendarDays className="h-5 w-5 shrink-0" strokeWidth={2.35} />
             <span>الموقف اليومي</span>
           </button>
 
@@ -990,11 +1083,13 @@ export function ThreeRectanglesWorkspace({
             role="tab"
             aria-selected={workspaceTask === 'leaves'}
             onClick={() => setWorkspaceTask('leaves')}
-            className={`flex h-11 items-center gap-2.5 px-5 text-[15.5px] font-bold ${
-              workspaceTask === 'leaves' ? 'primary-action' : 'btn-secondary'
+            className={`flex h-10 shrink-0 items-center gap-2 whitespace-nowrap rounded-lg px-3.5 text-[14px] font-bold transition-colors ${
+              workspaceTask === 'leaves'
+                ? 'bg-surface text-accent shadow-xs'
+                : 'text-ink-muted hover:text-rock'
             }`}
           >
-            <CalendarOff className="h-5 w-5" strokeWidth={2.1} />
+            <CalendarOff className="h-5 w-5 shrink-0" strokeWidth={2.35} />
             <span>الإجازات</span>
           </button>
 
@@ -1003,11 +1098,13 @@ export function ThreeRectanglesWorkspace({
             role="tab"
             aria-selected={workspaceTask === 'mobashara'}
             onClick={handleOpenMobasharaTask}
-            className={`flex h-11 items-center gap-2.5 px-5 text-[15.5px] font-bold ${
-              workspaceTask === 'mobashara' ? 'primary-action' : 'btn-secondary'
+            className={`flex h-10 shrink-0 items-center gap-2 whitespace-nowrap rounded-lg px-3.5 text-[14px] font-bold transition-colors ${
+              workspaceTask === 'mobashara'
+                ? 'bg-surface text-accent shadow-xs'
+                : 'text-ink-muted hover:text-rock'
             }`}
           >
-            <UserCheck className="h-5 w-5" strokeWidth={2.1} />
+            <UserCheck className="h-5 w-5 shrink-0" strokeWidth={2.35} />
             <span>المباشرة والانفكاك</span>
           </button>
 
@@ -1016,11 +1113,13 @@ export function ThreeRectanglesWorkspace({
             role="tab"
             aria-selected={workspaceTask === 'dispatch'}
             onClick={handleOpenDispatchTask}
-            className={`flex h-11 items-center gap-2.5 px-5 text-[15.5px] font-bold ${
-              workspaceTask === 'dispatch' ? 'primary-action' : 'btn-secondary'
+            className={`flex h-10 shrink-0 items-center gap-2 whitespace-nowrap rounded-lg px-3.5 text-[14px] font-bold transition-colors ${
+              workspaceTask === 'dispatch'
+                ? 'bg-surface text-accent shadow-xs'
+                : 'text-ink-muted hover:text-rock'
             }`}
           >
-            <Truck className="h-5 w-5" strokeWidth={2.1} />
+            <Truck className="h-5 w-5 shrink-0" strokeWidth={2.35} />
             <span>الإيفادات</span>
           </button>
 
@@ -1029,11 +1128,13 @@ export function ThreeRectanglesWorkspace({
             role="tab"
             aria-selected={workspaceTask === 'outgoing_action'}
             onClick={() => setWorkspaceTask('outgoing_action')}
-            className={`flex h-11 items-center gap-2.5 px-5 text-[15.5px] font-bold ${
-              workspaceTask === 'outgoing_action' ? 'primary-action' : 'btn-secondary'
+            className={`flex h-10 shrink-0 items-center gap-2 whitespace-nowrap rounded-lg px-3.5 text-[14px] font-bold transition-colors ${
+              workspaceTask === 'outgoing_action'
+                ? 'bg-surface text-accent shadow-xs'
+                : 'text-ink-muted hover:text-rock'
             }`}
           >
-            <FileSearch className="h-5 w-5" strokeWidth={2.1} />
+            <FileSearch className="h-5 w-5 shrink-0" strokeWidth={2.35} />
             <span>عمل صادر</span>
           </button>
 
@@ -1042,17 +1143,19 @@ export function ThreeRectanglesWorkspace({
             role="tab"
             aria-selected={workspaceTask === 'endorsements'}
             onClick={() => setWorkspaceTask('endorsements')}
-            className={`flex h-11 items-center gap-2.5 px-5 text-[15.5px] font-bold ${
-              workspaceTask === 'endorsements' ? 'primary-action' : 'btn-secondary'
+            className={`flex h-10 shrink-0 items-center gap-2 whitespace-nowrap rounded-lg px-3.5 text-[14px] font-bold transition-colors ${
+              workspaceTask === 'endorsements'
+                ? 'bg-surface text-accent shadow-xs'
+                : 'text-ink-muted hover:text-rock'
             }`}
           >
-            <FileCheck2 className="h-5 w-5" strokeWidth={2.1} />
-            <span>التأييدات الإدارية</span>
+            <FileCheck2 className="h-5 w-5 shrink-0" strokeWidth={2.35} />
+            <span>التأييدات</span>
           </button>
         </div>
 
-        <span className="text-[13.5px] font-medium text-ink-muted">
-          توقيت بغداد: {baghdadToday.weekdayName} ({baghdadToday.dateFormatted})
+        <span className="secondary-hint shrink-0 text-[12.5px] font-medium text-ink-muted tabular-nums">
+          {baghdadToday.weekdayName} · {baghdadToday.dateFormatted}
         </span>
       </div>
 
@@ -1806,7 +1909,10 @@ export function ThreeRectanglesWorkspace({
                         spellCheck={false}
                         data-lpignore="true"
                         role="combobox"
-                        aria-expanded={dispVehicleDropdownOpen || (plateFocused && plateSuggestions.length > 0)}
+                        aria-expanded={
+                          dispVehicleDropdownOpen ||
+                          (plateFocused && plateTrimmed.length > 0 && !matchedRegisteredVehicle)
+                        }
                         aria-controls="dispatch-vehicle-listbox"
                         value={dispVehiclePlate}
                         onClick={() => {
@@ -1817,7 +1923,42 @@ export function ThreeRectanglesWorkspace({
                         onFocus={() => setPlateFocused(true)}
                         onChange={(e) => {
                           handleVehiclePlateChange(e.target.value);
-                          if (dispVehicleDropdownOpen) setDispVehicleDropdownOpen(false);
+                          setPlateFocused(true);
+                          setDispVehicleDropdownOpen(false);
+                          setDispVehicleTypeDropdownOpen(false);
+                        }}
+                        onKeyDown={(e) => {
+                          const isListVisible =
+                            dispVehicleDropdownOpen ||
+                            (plateFocused && plateTrimmed.length > 0 && !matchedRegisteredVehicle);
+                          if (!isListVisible || visiblePlateOptions.length === 0) {
+                            if (e.key === 'Escape') {
+                              setDispVehicleDropdownOpen(false);
+                              setPlateFocused(false);
+                            } else if (e.key === 'ArrowDown') {
+                              e.preventDefault();
+                              setDispVehicleDropdownOpen(true);
+                              setPlateFocused(true);
+                            }
+                            return;
+                          }
+                          if (e.key === 'ArrowDown') {
+                            e.preventDefault();
+                            setVehiclePlateActiveIdx((prev) => (prev + 1) % visiblePlateOptions.length);
+                          } else if (e.key === 'ArrowUp') {
+                            e.preventDefault();
+                            setVehiclePlateActiveIdx(
+                              (prev) => (prev - 1 + visiblePlateOptions.length) % visiblePlateOptions.length,
+                            );
+                          } else if (e.key === 'Enter') {
+                            e.preventDefault();
+                            const picked = visiblePlateOptions[vehiclePlateActiveIdx];
+                            if (picked) handleSelectRegisteredVehicle(picked);
+                          } else if (e.key === 'Escape') {
+                            e.preventDefault();
+                            setDispVehicleDropdownOpen(false);
+                            setPlateFocused(false);
+                          }
                         }}
                         placeholder="اكتب الرقم أو اختر من القائمة..."
                         className="h-11 w-full rounded-xl border border-line bg-surface pr-3.5 pl-11 text-[15px] font-semibold text-ink focus:border-accent focus:outline-none"
@@ -1828,6 +1969,7 @@ export function ThreeRectanglesWorkspace({
                         data-testid="dispatch-vehicle-dropdown-btn"
                         onClick={() => {
                           setDispVehicleDropdownOpen((prev) => !prev);
+                          setDispVehicleTypeDropdownOpen(false);
                           setPlateFocused(false);
                         }}
                         className="icon-btn-tactile absolute top-1/2 left-1.5 flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-lg"
@@ -1843,28 +1985,34 @@ export function ThreeRectanglesWorkspace({
                     {(dispVehicleDropdownOpen ||
                       (plateFocused &&
                         plateTrimmed.length > 0 &&
-                        !matchedRegisteredVehicle &&
-                        plateSuggestions.length > 0)) && (
+                        !matchedRegisteredVehicle)) && (
                       <div
                         id="dispatch-vehicle-listbox"
                         role="listbox"
                         aria-label="قائمة عجلات القسم"
                         className="absolute right-0 left-0 z-30 mt-1 max-h-60 overflow-auto rounded-xl border border-line bg-surface p-1 shadow-xl"
                       >
-                        {(dispVehicleDropdownOpen ? availableVehicles : plateSuggestions).length === 0 ? (
+                        {visiblePlateOptions.length === 0 ? (
                           <div className="px-3.5 py-2.5 text-center text-[13.5px] font-semibold text-ink-muted">
-                            لا توجد عجلات مسجلة
+                            {plateTrimmed
+                              ? 'لا توجد عجلة مطابقة لعبارة البحث'
+                              : 'لا توجد عجلات مسجلة'}
                           </div>
                         ) : (
-                          (dispVehicleDropdownOpen ? availableVehicles : plateSuggestions).map((veh) => {
+                          visiblePlateOptions.map((veh, vIdx) => {
                             const isSelected =
                               matchedRegisteredVehicle?.id === veh.id;
+                            const isHighlighted = vIdx === vehiclePlateActiveIdx;
                             return (
                               <button
                                 key={veh.id}
+                                ref={(el) => {
+                                  vehiclePlateOptionRefs.current[vIdx] = el;
+                                }}
                                 type="button"
                                 role="option"
-                                aria-selected={isSelected}
+                                aria-selected={isSelected || isHighlighted}
+                                onMouseEnter={() => setVehiclePlateActiveIdx(vIdx)}
                                 onMouseDown={(ev) => {
                                   ev.preventDefault();
                                   handleSelectRegisteredVehicle(veh);
@@ -1872,7 +2020,9 @@ export function ThreeRectanglesWorkspace({
                                 className={`flex w-full items-center justify-between gap-2 rounded-lg px-3.5 py-2 text-right text-[14px] transition-colors ${
                                   isSelected
                                     ? 'bg-accent text-on-primary font-bold'
-                                    : 'hover:bg-accent-soft'
+                                    : isHighlighted
+                                      ? 'bg-accent-soft text-rock font-semibold'
+                                      : 'hover:bg-accent-soft'
                                 }`}
                               >
                                 <span
@@ -1883,9 +2033,9 @@ export function ThreeRectanglesWorkspace({
                                   {veh.plateNumber}
                                 </span>
                                 <span
-                                  className={
+                                  className={`whitespace-normal break-words ${
                                     isSelected ? 'text-on-primary/90' : 'text-ink-muted'
-                                  }
+                                  }`}
                                 >
                                   {veh.vehicleType}
                                 </span>
@@ -1925,8 +2075,37 @@ export function ThreeRectanglesWorkspace({
                         }}
                         onChange={(e) => {
                           setDispVehicleType(e.target.value);
-                          if (dispVehicleTypeDropdownOpen) setDispVehicleTypeDropdownOpen(false);
+                          setDispVehicleTypeDropdownOpen(!isUnregisteredPlate);
+                          setDispVehicleDropdownOpen(false);
+                          setPlateFocused(false);
                           if (dispErrors.length > 0) setDispErrors([]);
+                        }}
+                        onKeyDown={(e) => {
+                          if (!dispVehicleTypeDropdownOpen || visibleTypeOptions.length === 0) {
+                            if (e.key === 'Escape') {
+                              setDispVehicleTypeDropdownOpen(false);
+                            } else if (e.key === 'ArrowDown') {
+                              e.preventDefault();
+                              setDispVehicleTypeDropdownOpen(true);
+                            }
+                            return;
+                          }
+                          if (e.key === 'ArrowDown') {
+                            e.preventDefault();
+                            setVehicleTypeActiveIdx((prev) => (prev + 1) % visibleTypeOptions.length);
+                          } else if (e.key === 'ArrowUp') {
+                            e.preventDefault();
+                            setVehicleTypeActiveIdx(
+                              (prev) => (prev - 1 + visibleTypeOptions.length) % visibleTypeOptions.length,
+                            );
+                          } else if (e.key === 'Enter') {
+                            e.preventDefault();
+                            const picked = visibleTypeOptions[vehicleTypeActiveIdx];
+                            if (picked) handleSelectRegisteredVehicle(picked);
+                          } else if (e.key === 'Escape') {
+                            e.preventDefault();
+                            setDispVehicleTypeDropdownOpen(false);
+                          }
                         }}
                         placeholder={
                           isUnregisteredPlate
@@ -1961,37 +2140,56 @@ export function ThreeRectanglesWorkspace({
                         aria-label="قائمة العجلات بالنوع والرقم"
                         className="absolute right-0 left-0 z-30 mt-1 max-h-60 overflow-auto rounded-xl border border-line bg-surface p-1 shadow-xl"
                       >
-                        {availableVehicles.map((veh) => {
-                          const isSelected = matchedRegisteredVehicle?.id === veh.id;
-                          return (
-                            <button
-                              key={veh.id}
-                              type="button"
-                              role="option"
-                              aria-selected={isSelected}
-                              onMouseDown={(ev) => {
-                                ev.preventDefault();
-                                handleSelectRegisteredVehicle(veh);
-                              }}
-                              className={`flex w-full items-center justify-between gap-2 rounded-lg px-3.5 py-2 text-right text-[14px] transition-colors ${
-                                isSelected
-                                  ? 'bg-accent text-on-primary font-bold'
-                                  : 'hover:bg-accent-soft'
-                              }`}
-                            >
-                              <span className={isSelected ? 'text-on-primary' : 'font-bold text-rock'}>
-                                {veh.vehicleType}
-                              </span>
-                              <span
-                                className={`font-mono font-bold ${
-                                  isSelected ? 'text-on-primary/90' : 'text-accent'
+                        {visibleTypeOptions.length === 0 ? (
+                          <div className="px-3.5 py-2.5 text-center text-[13.5px] font-semibold text-ink-muted">
+                            {dispVehicleType.trim()
+                              ? 'لا توجد عجلة مطابقة لعبارة البحث'
+                              : 'لا توجد عجلات مسجلة'}
+                          </div>
+                        ) : (
+                          visibleTypeOptions.map((veh, vIdx) => {
+                            const isSelected = matchedRegisteredVehicle?.id === veh.id;
+                            const isHighlighted = vIdx === vehicleTypeActiveIdx;
+                            return (
+                              <button
+                                key={veh.id}
+                                ref={(el) => {
+                                  vehicleTypeOptionRefs.current[vIdx] = el;
+                                }}
+                                type="button"
+                                role="option"
+                                aria-selected={isSelected || isHighlighted}
+                                onMouseEnter={() => setVehicleTypeActiveIdx(vIdx)}
+                                onMouseDown={(ev) => {
+                                  ev.preventDefault();
+                                  handleSelectRegisteredVehicle(veh);
+                                }}
+                                className={`flex w-full items-center justify-between gap-2 rounded-lg px-3.5 py-2 text-right text-[14px] transition-colors ${
+                                  isSelected
+                                    ? 'bg-accent text-on-primary font-bold'
+                                    : isHighlighted
+                                      ? 'bg-accent-soft text-rock font-semibold'
+                                      : 'hover:bg-accent-soft'
                                 }`}
                               >
-                                {veh.plateNumber}
-                              </span>
-                            </button>
-                          );
-                        })}
+                                <span
+                                  className={`whitespace-normal break-words ${
+                                    isSelected ? 'text-on-primary' : 'font-bold text-rock'
+                                  }`}
+                                >
+                                  {veh.vehicleType}
+                                </span>
+                                <span
+                                  className={`shrink-0 font-mono font-bold ${
+                                    isSelected ? 'text-on-primary/90' : 'text-accent'
+                                  }`}
+                                >
+                                  {veh.plateNumber}
+                                </span>
+                              </button>
+                            );
+                          })
+                        )}
                       </div>
                     )}
                   </div>
@@ -2858,20 +3056,58 @@ export function ThreeRectanglesWorkspace({
                   </h2>
                 </div>
 
-                <button
-                  type="button"
-                  onClick={() => handleCopy('corrected', correctedText)}
-                  disabled={!correctedText.trim()}
-                  title="نسخ"
-                  aria-label="نسخ النص المصحح"
-                  className="icon-btn-tactile flex h-12 w-12 items-center justify-center rounded-xl disabled:cursor-not-allowed disabled:opacity-30"
-                >
-                  {copiedTarget === 'corrected' ? (
-                    <Check className="h-6 w-6 text-accent" strokeWidth={2.4} />
-                  ) : (
-                    <Copy className="h-6 w-6" strokeWidth={1.95} />
+                <div className="flex items-center gap-2">
+                  {authHeaders && (
+                    <button
+                      type="button"
+                      onClick={() => void handleApproveForLearning()}
+                      disabled={!correctedText.trim() || learningSaveState === 'saving'}
+                      title={
+                        learningSaveState === 'saved'
+                          ? 'تم اعتماد التعديل للتعلم'
+                          : 'اعتماد هذا النص وتعديلاتك للتعلم المستمر'
+                      }
+                      aria-label="اعتماد للتعلم"
+                      className={`flex h-11 items-center gap-1.5 rounded-xl border px-3 text-[13px] font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-35 ${
+                        learningSaveState === 'saved'
+                          ? 'border-accent/40 bg-accent text-on-primary'
+                          : learningSaveState === 'error'
+                            ? 'border-danger-ink/40 bg-danger-surface text-danger-ink'
+                            : 'border-line bg-surface text-ink-muted hover:text-ink'
+                      }`}
+                    >
+                      {learningSaveState === 'saved' ? (
+                        <>
+                          <Check className="h-4 w-4" strokeWidth={2.4} />
+                          <span className="hidden sm:inline">تم الاعتماد</span>
+                        </>
+                      ) : (
+                        <span>
+                          {learningSaveState === 'saving'
+                            ? 'جارٍ الحفظ...'
+                            : learningSaveState === 'error'
+                              ? 'تعذّر الحفظ'
+                              : 'اعتماد للتعلم'}
+                        </span>
+                      )}
+                    </button>
                   )}
-                </button>
+
+                  <button
+                    type="button"
+                    onClick={() => handleCopy('corrected', correctedText)}
+                    disabled={!correctedText.trim()}
+                    title="نسخ"
+                    aria-label="نسخ النص المصحح"
+                    className="icon-btn-tactile flex h-12 w-12 items-center justify-center rounded-xl disabled:cursor-not-allowed disabled:opacity-30"
+                  >
+                    {copiedTarget === 'corrected' ? (
+                      <Check className="h-6 w-6 text-accent" strokeWidth={2.4} />
+                    ) : (
+                      <Copy className="h-6 w-6" strokeWidth={1.95} />
+                    )}
+                  </button>
+                </div>
               </div>
 
               <div className="relative grid flex-1">

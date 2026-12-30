@@ -234,6 +234,88 @@ function initSchema(db: DatabaseSync): void {
       records_json TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS staff_audit_log (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      action TEXT NOT NULL,
+      summary TEXT NOT NULL,
+      actor_id TEXT NOT NULL,
+      actor_name TEXT NOT NULL,
+      before_json TEXT,
+      after_json TEXT,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_staff_audit_created_at ON staff_audit_log(created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS user_preferences (
+      owner_id TEXT PRIMARY KEY,
+      data_json TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS learning_cases (
+      id TEXT PRIMARY KEY,
+      owner_id TEXT NOT NULL,
+      task_type TEXT NOT NULL,
+      original_text TEXT NOT NULL,
+      suggested_text TEXT NOT NULL,
+      approved_text TEXT NOT NULL,
+      error_types_json TEXT NOT NULL,
+      edit_type TEXT NOT NULL,
+      category TEXT NOT NULL,
+      diff_summary TEXT NOT NULL,
+      confidence INTEGER NOT NULL DEFAULT 0,
+      notes TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_learning_cases_owner_created ON learning_cases(owner_id, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS learning_rules (
+      id TEXT PRIMARY KEY,
+      owner_id TEXT NOT NULL,
+      scope TEXT NOT NULL,
+      category TEXT NOT NULL,
+      edit_type TEXT NOT NULL,
+      source_pattern TEXT NOT NULL,
+      target_replacement TEXT NOT NULL,
+      rationale TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL,
+      evidence_count INTEGER NOT NULL DEFAULT 1,
+      confidence INTEGER NOT NULL DEFAULT 50,
+      usage_count INTEGER NOT NULL DEFAULT 0,
+      conflict_flag INTEGER NOT NULL DEFAULT 0,
+      test_passed INTEGER NOT NULL DEFAULT 0,
+      test_report_json TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      approved_by TEXT
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_learning_rules_scope_status ON learning_rules(scope, status);
+    CREATE INDEX IF NOT EXISTS idx_learning_rules_owner ON learning_rules(owner_id, status);
+
+    CREATE TABLE IF NOT EXISTS learning_terms (
+      id TEXT PRIMARY KEY,
+      owner_id TEXT NOT NULL,
+      scope TEXT NOT NULL,
+      term TEXT NOT NULL,
+      preferred_form TEXT NOT NULL,
+      domain TEXT NOT NULL DEFAULT 'عام',
+      status TEXT NOT NULL DEFAULT 'active',
+      notes TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_learning_terms_owner ON learning_terms(owner_id, scope, status);
+
+    CREATE TABLE IF NOT EXISTS learning_settings (
+      owner_id TEXT PRIMARY KEY,
+      auto_learn_enabled INTEGER NOT NULL DEFAULT 1,
+      updated_at TEXT NOT NULL
+    );
   `);
 }
 

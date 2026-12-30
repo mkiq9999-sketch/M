@@ -239,18 +239,18 @@ export function ArabicCalendarModal({
       }}
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-2.5 backdrop-blur-[2px] sm:p-6"
     >
-      <div className="max-h-[94dvh] w-full max-w-[560px] overflow-y-auto rounded-3xl border border-line bg-surface text-ink shadow-2xl">
+      <div className="max-h-[92dvh] w-full max-w-[440px] overflow-y-auto rounded-2xl border border-line bg-surface text-ink shadow-2xl sm:max-w-[465px]">
         {/* Top Modal Header */}
-        <div className="flex items-center justify-between gap-3 border-b border-line bg-accent-soft/75 px-4 py-3 sm:px-6 sm:py-4">
-          <div className="flex items-center gap-3">
-            <span className="icon-badge flex h-10 w-10 items-center justify-center rounded-xl">
-              <CalendarDays className="h-5 w-5" strokeWidth={2.1} />
+        <div className="flex items-center justify-between gap-2.5 border-b border-line bg-accent-soft/75 px-3.5 py-2.5 sm:px-5 sm:py-3">
+          <div className="flex items-center gap-2.5">
+            <span className="icon-badge flex h-9 w-9 items-center justify-center rounded-xl">
+              <CalendarDays className="h-4.5 w-4.5" strokeWidth={2.1} />
             </span>
             <div>
-              <h2 className="text-[18px] font-extrabold text-rock sm:text-[20px]">
+              <h2 className="text-[16.5px] font-extrabold text-rock sm:text-[18px]">
                 {title}
               </h2>
-              <p className="text-[12.5px] font-semibold text-ink-muted">
+              <p className="text-[12px] font-semibold text-ink-muted">
                 التاريخ الميلادي بصيغة (يوم / شهر / سنة)
               </p>
             </div>
@@ -260,29 +260,29 @@ export function ArabicCalendarModal({
             type="button"
             onClick={onCancel}
             aria-label="إغلاق التقويم"
-            className="btn-secondary flex h-10 w-10 items-center justify-center rounded-xl"
+            className="btn-secondary flex h-9 w-9 items-center justify-center rounded-xl"
           >
-            <X className="h-5 w-5" />
+            <X className="h-4.5 w-4.5" />
           </button>
         </div>
 
-        <div className="space-y-3 p-3.5 sm:space-y-5 sm:p-6">
+        <div className="space-y-2.5 p-3 sm:space-y-3.5 sm:p-4.5">
           {/* Month / Year Prominent Banner + Prev/Next Buttons */}
-          <div className="flex items-center justify-between gap-2 rounded-2xl border border-line bg-canvas px-3 py-2.5 sm:px-4">
+          <div className="flex items-center justify-between gap-2 rounded-xl border border-line bg-canvas px-2.5 py-2 sm:px-3.5">
             <button
               type="button"
               onClick={goToPrevMonth}
               aria-label="الشهر السابق"
               title="الشهر السابق"
-              className="btn-secondary flex h-11 items-center gap-1 rounded-xl px-3 text-[13.5px] font-bold sm:px-4"
+              className="btn-secondary flex h-9.5 items-center gap-1 rounded-xl px-2.5 text-[13px] font-bold sm:h-10 sm:px-3.5"
             >
-              <ChevronRight className="h-5 w-5" strokeWidth={2.2} />
+              <ChevronRight className="h-4.5 w-4.5" strokeWidth={2.2} />
               <span className="hidden sm:inline">السابق</span>
             </button>
 
             <div
               data-testid="calendar-header-label"
-              className="text-center text-[19px] font-extrabold tracking-tight text-rock sm:text-[23px]"
+              className="text-center text-[17px] font-extrabold tracking-tight text-rock sm:text-[20px]"
             >
               {ARABIC_GREGORIAN_MONTHS[viewMonth - 1]}{' '}
               <span dir="ltr" className="font-mono text-accent">
@@ -295,15 +295,15 @@ export function ArabicCalendarModal({
               onClick={goToNextMonth}
               aria-label="الشهر التالي"
               title="الشهر التالي"
-              className="btn-secondary flex h-11 items-center gap-1 rounded-xl px-3 text-[13.5px] font-bold sm:px-4"
+              className="btn-secondary flex h-9.5 items-center gap-1 rounded-xl px-2.5 text-[13px] font-bold sm:h-10 sm:px-3.5"
             >
               <span className="hidden sm:inline">التالي</span>
-              <ChevronLeft className="h-5 w-5" strokeWidth={2.2} />
+              <ChevronLeft className="h-4.5 w-4.5" strokeWidth={2.2} />
             </button>
           </div>
 
           {/* Quick Jump to Specific Month & Year + Jump Today */}
-          <div className="grid grid-cols-12 items-center gap-2 sm:gap-2.5">
+          <div className="grid grid-cols-12 items-center gap-2">
             <div className="col-span-5">
               <label htmlFor="cal-quick-month" className="sr-only">
                 الانتقال السريع إلى الشهر
@@ -313,7 +313,7 @@ export function ArabicCalendarModal({
                 aria-label="الانتقال السريع إلى الشهر"
                 value={viewMonth}
                 onChange={(e) => setViewMonth(Number(e.target.value))}
-                className="h-11 w-full rounded-xl border border-line bg-canvas px-2.5 text-[13.5px] font-bold text-ink focus:border-accent focus:outline-none sm:px-3 sm:text-[14.5px]"
+                className="h-10 w-full rounded-xl border border-line bg-canvas px-2 text-[13px] font-bold text-ink focus:border-accent focus:outline-none sm:px-2.5 sm:text-[13.5px]"
               >
                 {ARABIC_GREGORIAN_MONTHS.map((mName, idx) => (
                   <option key={mName} value={idx + 1}>
@@ -332,7 +332,7 @@ export function ArabicCalendarModal({
                 aria-label="الانتقال السريع إلى السنة"
                 value={viewYear}
                 onChange={(e) => setViewYear(Number(e.target.value))}
-                className="h-11 w-full rounded-xl border border-line bg-canvas px-2 font-mono text-[14px] font-bold text-ink focus:border-accent focus:outline-none sm:px-3 sm:text-[15px]"
+                className="h-10 w-full rounded-xl border border-line bg-canvas px-2 font-mono text-[13.5px] font-bold text-ink focus:border-accent focus:outline-none sm:px-2.5 sm:text-[14px]"
               >
                 {YEAR_OPTIONS.map((yr) => (
                   <option key={yr} value={yr}>
@@ -346,20 +346,20 @@ export function ArabicCalendarModal({
               <button
                 type="button"
                 onClick={handleJumpToToday}
-                className="btn-secondary flex h-11 w-full items-center justify-center gap-1 rounded-xl px-2 text-[13px] font-bold text-accent sm:gap-1.5 sm:px-3 sm:text-[13.5px]"
+                className="btn-secondary flex h-10 w-full items-center justify-center gap-1 rounded-xl px-2 text-[12.5px] font-bold text-accent sm:text-[13px]"
               >
-                <RotateCcw className="h-4 w-4 shrink-0" />
+                <RotateCcw className="h-3.5 w-3.5 shrink-0" />
                 <span>اليوم</span>
               </button>
             </div>
           </div>
 
           {/* Weekday Headers: Strictly Saturday to Friday */}
-          <div className="grid grid-cols-7 gap-1.5 text-center sm:gap-2">
+          <div className="grid grid-cols-7 gap-1 text-center sm:gap-1.5">
             {SATURDAY_FIRST_WEEKDAYS.map((dayName) => (
               <div
                 key={dayName}
-                className="rounded-lg bg-surface-muted/75 py-2 text-[12px] font-extrabold text-ink-muted sm:text-[13.5px]"
+                className="rounded-lg bg-surface-muted/75 py-1.5 text-[11.5px] font-extrabold text-ink-muted sm:text-[12.5px]"
               >
                 {dayName}
               </div>
@@ -369,7 +369,7 @@ export function ArabicCalendarModal({
           {/* Calendar Day Grid */}
           <div
             data-testid="calendar-days-grid"
-            className="grid grid-cols-7 gap-1.5 sm:gap-2"
+            className="grid grid-cols-7 gap-1 sm:gap-1.5"
           >
             {gridCells.map((cell) => {
               const isToday = cell.isoDate === today.isoDate;
@@ -383,7 +383,7 @@ export function ArabicCalendarModal({
                   aria-label={`${cell.day}/${cell.month}/${cell.year}${isToday ? ' (اليوم)' : ''}`}
                   aria-pressed={isSelected}
                   onClick={() => handleDayClick(cell)}
-                  className={`relative flex h-11 flex-col items-center justify-center rounded-xl font-mono text-[16px] font-bold transition-all sm:h-14 sm:text-[18px] ${
+                  className={`relative flex h-9.5 flex-col items-center justify-center rounded-xl font-mono text-[14.5px] font-bold transition-all sm:h-11 sm:text-[16px] ${
                     isSelected
                       ? 'primary-action scale-[1.03] shadow-md ring-2 ring-accent/40'
                       : isToday
@@ -396,7 +396,7 @@ export function ArabicCalendarModal({
                   <span className="tabular-nums leading-none">{cell.day}</span>
                   {isToday && (
                     <span
-                      className={`mt-0.5 text-[9.5px] font-sans font-extrabold leading-none sm:text-[10px] ${
+                      className={`mt-0.5 text-[9px] font-sans font-extrabold leading-none ${
                         isSelected ? 'text-on-primary/90' : 'text-accent'
                       }`}
                     >
@@ -411,14 +411,14 @@ export function ArabicCalendarModal({
           {/* Selected Date Live Summary Box */}
           <div
             data-testid="calendar-selected-summary"
-            className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-accent/35 bg-accent-soft/60 px-4 py-3 text-[14.5px] sm:text-[15.5px]"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-accent/35 bg-accent-soft/60 px-3.5 py-2 text-[13.5px] sm:text-[14.5px]"
           >
             {draftDisplay ? (
               <>
                 <span className="font-bold text-rock">
                   التاريخ المختار: {draftDisplay.weekdayName}
                 </span>
-                <span dir="ltr" className="font-mono text-[17px] font-extrabold text-accent">
+                <span dir="ltr" className="font-mono text-[15.5px] font-extrabold text-accent">
                   {draftDisplay.formatted}
                 </span>
               </>
@@ -430,11 +430,11 @@ export function ArabicCalendarModal({
           </div>
 
           {/* Modal Action Buttons: Confirm & Cancel */}
-          <div className="grid grid-cols-2 gap-2.5 pt-1 sm:flex sm:flex-row sm:items-center sm:justify-end">
+          <div className="grid grid-cols-2 gap-2 pt-0.5 sm:flex sm:flex-row sm:items-center sm:justify-end">
             <button
               type="button"
               onClick={onCancel}
-              className="btn-secondary h-11 rounded-xl px-5 text-[15px] font-bold sm:h-12 sm:min-w-[120px] sm:px-6 sm:text-[15.5px]"
+              className="btn-secondary h-10 rounded-xl px-4 text-[14px] font-bold sm:min-w-[105px] sm:px-5 sm:text-[14.5px]"
             >
               إلغاء
             </button>
@@ -444,9 +444,9 @@ export function ArabicCalendarModal({
               onClick={() => {
                 if (draftIso) onConfirm(draftIso);
               }}
-              className="primary-action flex h-11 items-center justify-center gap-2 rounded-xl px-5 text-[15.5px] font-extrabold disabled:cursor-not-allowed disabled:opacity-45 sm:h-12 sm:min-w-[150px] sm:px-7 sm:text-[16px]"
+              className="primary-action flex h-10 items-center justify-center gap-1.5 rounded-xl px-4 text-[14.5px] font-extrabold disabled:cursor-not-allowed disabled:opacity-45 sm:min-w-[130px] sm:px-6 sm:text-[15px]"
             >
-              <Check className="h-5 w-5" strokeWidth={2.5} />
+              <Check className="h-4.5 w-4.5" strokeWidth={2.5} />
               <span>تأكيد</span>
             </button>
           </div>

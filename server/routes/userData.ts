@@ -21,13 +21,24 @@ import {
   loadReferenceStaff,
   loadUserHistory,
   loadUserMemory,
+  loadUserPreferences,
   mergeUserHistory,
   mergeUserMemory,
   resolveAuthoritativeStaffDetailsForUser,
   saveReferenceStaff,
   saveUserMemory,
+  saveUserPreferences,
   saveUserPrivateStaff,
 } from '../userDataStore.ts';
+import {
+  addReferenceStaffMember,
+  deleteReferenceStaffMember,
+  loadStaffAuditLog,
+  mergeImportReferenceStaff,
+  StaffConflictError,
+  updateReferenceStaffMember,
+} from '../staffDirectoryService.ts';
+import { sanitizeThemeConfig } from '../../src/lib/theme.ts';
 import { rejectOwnerTampering } from './shared.ts';
 
 const uploadJsonParser = express.json({ limit: BODY_LIMITS.upload });
@@ -228,6 +239,9 @@ export function createUserDataRouter(): Router {
       privateNames: details.privateNames,
       conflicts: details.conflicts,
       updatedAt: details.referenceUpdatedAt,
+      updatedBy: details.referenceUpdatedBy,
+      updatedByName: details.referenceUpdatedByName,
+      auditLog: loadStaffAuditLog(30),
       source: details.source,
     });
   });
@@ -236,15 +250,31 @@ export function createUserDataRouter(): Router {
     const authUser = getAuthUser(req)!;
     if (rejectOwnerTampering(req, res, authUser)) return;
     const details = resolveAuthoritativeStaffDetailsForUser(authUser.userId);
+    const canManage = hasPermission(authUser, 'staff:manage');
     res.json({
       referenceUpdatedAt: details.referenceUpdatedAt,
+      referenceUpdatedBy: details.referenceUpdatedBy,
+      referenceUpdatedByName: details.referenceUpdatedByName,
+      auditLog: loadStaffAuditLog(30),
       rawNames: details.mergedRawNames,
       referenceRawNames: details.referenceRawNames,
       privateNames: details.privateNames,
       acceptedPrivateNames: details.acceptedPrivateNames,
       conflicts: details.conflicts,
       source: details.source,
-      canEditReference: hasPermission(authUser, 'staff:manage'),
+      canEditReference: canManage,
+      canCreateReference: canManage || hasPermission(authUser, 'staff:create'),
+      canUpdateReference: canManage || hasPermission(authUser, 'staff:update'),
+      canDeleteReference: canManage || hasPermission(authUser, 'staff:delete'),
+    });
+  });
+
+  router.get('/staff/audit', requireAuth, requirePermission('staff:read'), (req, res) => {
+    const authUser = getAuthUser(req)!;
+    if (rejectOwnerTampering(req, res, authUser)) return;
+    const limit = Number(req.query.limit ?? 30);
+    res.json({
+      auditLog: loadStaffAuditLog(limit),
     });
   });
 
@@ -273,14 +303,238 @@ export function createUserDataRouter(): Router {
       res.status(400).json({ error: 'الدليل المرجعي لا يمكن أن يكون فارغاً.' });
       return;
     }
-    const saved = saveReferenceStaff(rawNames, authUser.userId);
+    const saved = saveReferenceStaff(rawNames, authUser.userId, authUser.username);
     const details = resolveAuthoritativeStaffDetailsForUser(authUser.userId);
     res.json({
       ok: true,
       updatedAt: saved.updatedAt,
+      updatedBy: saved.updatedBy,
+      updatedByName: details.referenceUpdatedByName,
+      auditLog: loadStaffAuditLog(30),
       rawNames: details.mergedRawNames,
       referenceRawNames: details.referenceRawNames,
       conflicts: details.conflicts,
+    });
+  });
+
+  router.post(
+    '/staff/reference/members',
+    requireAuth,
+    (req, res) => {
+      const authUser = getAuthUser(req)!;
+      if (rejectOwnerTampering(req, res, authUser)) return;
+      if (
+        !hasPermission(authUser, 'staff:manage') &&
+        !hasPermission(authUser, 'staff:create')
+      ) {
+        res.status(403).json({ error: 'لا تملك صلاحية إضافة منتسب إلى الدليل المعتمد.' });
+        return;
+      }
+      try {
+        const body = (req.body ?? {}) as { name?: unknown; employeeId?: unknown };
+        const result = addReferenceStaffMember({
+          name: typeof body.name === 'string' ? body.name : '',
+          employeeId: typeof body.employeeId === 'string' ? body.employeeId : '',
+          actorId: authUser.userId,
+          actorName: authUser.username,
+        });
+        const details = resolveAuthoritativeStaffDetailsForUser(authUser.userId);
+        res.status(201).json({
+          ok: true,
+          member: result.member,
+          updatedAt: result.updatedAt,
+          updatedBy: result.updatedBy,
+          updatedByName: result.updatedByName,
+          auditEntry: result.auditEntry,
+          auditLog: loadStaffAuditLog(30),
+          rawNames: details.mergedRawNames,
+          referenceRawNames: details.referenceRawNames,
+        });
+      } catch (err) {
+        if (err instanceof StaffConflictError) {
+          res.status(err.statusCode).json({ error: err.message, details: err.details });
+          return;
+        }
+        console.error('[staff/reference/members POST error]', err);
+        res.status(500).json({ error: 'تعذّرت إضافة المنتسب إلى قاعدة البيانات.' });
+      }
+    },
+  );
+
+  router.put(
+    '/staff/reference/members',
+    requireAuth,
+    (req, res) => {
+      const authUser = getAuthUser(req)!;
+      if (rejectOwnerTampering(req, res, authUser)) return;
+      if (
+        !hasPermission(authUser, 'staff:manage') &&
+        !hasPermission(authUser, 'staff:update')
+      ) {
+        res.status(403).json({ error: 'لا تملك صلاحية تعديل سجلات الدليل المعتمد.' });
+        return;
+      }
+      try {
+        const body = (req.body ?? {}) as {
+          originalLineIndex?: unknown;
+          originalName?: unknown;
+          originalEmployeeId?: unknown;
+          name?: unknown;
+          employeeId?: unknown;
+        };
+        const result = updateReferenceStaffMember({
+          originalLineIndex:
+            typeof body.originalLineIndex === 'number' ? body.originalLineIndex : undefined,
+          originalName: typeof body.originalName === 'string' ? body.originalName : '',
+          originalEmployeeId:
+            typeof body.originalEmployeeId === 'string' ? body.originalEmployeeId : '',
+          name: typeof body.name === 'string' ? body.name : '',
+          employeeId: typeof body.employeeId === 'string' ? body.employeeId : '',
+          actorId: authUser.userId,
+          actorName: authUser.username,
+        });
+        const details = resolveAuthoritativeStaffDetailsForUser(authUser.userId);
+        res.json({
+          ok: true,
+          member: result.member,
+          updatedAt: result.updatedAt,
+          updatedBy: result.updatedBy,
+          updatedByName: result.updatedByName,
+          auditEntry: result.auditEntry,
+          auditLog: loadStaffAuditLog(30),
+          rawNames: details.mergedRawNames,
+          referenceRawNames: details.referenceRawNames,
+        });
+      } catch (err) {
+        if (err instanceof StaffConflictError) {
+          res.status(err.statusCode).json({ error: err.message, details: err.details });
+          return;
+        }
+        console.error('[staff/reference/members PUT error]', err);
+        res.status(500).json({ error: 'تعذّر تعديل بيانات المنتسب في قاعدة البيانات.' });
+      }
+    },
+  );
+
+  router.delete(
+    '/staff/reference/members',
+    requireAuth,
+    (req, res) => {
+      const authUser = getAuthUser(req)!;
+      if (rejectOwnerTampering(req, res, authUser)) return;
+      if (
+        !hasPermission(authUser, 'staff:manage') &&
+        !hasPermission(authUser, 'staff:delete')
+      ) {
+        res.status(403).json({ error: 'لا تملك صلاحية حذف منتسب من الدليل المعتمد.' });
+        return;
+      }
+      try {
+        const body = (req.body ?? {}) as {
+          lineIndex?: unknown;
+          name?: unknown;
+          employeeId?: unknown;
+        };
+        const result = deleteReferenceStaffMember({
+          lineIndex: typeof body.lineIndex === 'number' ? body.lineIndex : undefined,
+          name: typeof body.name === 'string' ? body.name : '',
+          employeeId: typeof body.employeeId === 'string' ? body.employeeId : '',
+          actorId: authUser.userId,
+          actorName: authUser.username,
+        });
+        const details = resolveAuthoritativeStaffDetailsForUser(authUser.userId);
+        res.json({
+          ok: true,
+          deletedMember: result.deletedMember,
+          updatedAt: result.updatedAt,
+          updatedBy: result.updatedBy,
+          updatedByName: result.updatedByName,
+          auditEntry: result.auditEntry,
+          auditLog: loadStaffAuditLog(30),
+          rawNames: details.mergedRawNames,
+          referenceRawNames: details.referenceRawNames,
+        });
+      } catch (err) {
+        if (err instanceof StaffConflictError) {
+          res.status(err.statusCode).json({ error: err.message, details: err.details });
+          return;
+        }
+        console.error('[staff/reference/members DELETE error]', err);
+        res.status(500).json({ error: 'تعذّر حذف المنتسب من قاعدة البيانات.' });
+      }
+    },
+  );
+
+  router.post(
+    '/staff/reference/import',
+    requireAuth,
+    requirePermission('staff:manage'),
+    async (req, res) => {
+      const authUser = getAuthUser(req)!;
+      if (rejectOwnerTampering(req, res, authUser)) return;
+      try {
+        const body = (req.body ?? {}) as { rawNames?: unknown; sourceLabel?: unknown };
+        const rawNames = typeof body.rawNames === 'string' ? body.rawNames.trim() : '';
+        if (!rawNames) {
+          res.status(400).json({ error: 'قائمة الاستيراد فارغة.' });
+          return;
+        }
+        const result = await mergeImportReferenceStaff(rawNames, {
+          actorId: authUser.userId,
+          actorName: authUser.username,
+          sourceLabel:
+            typeof body.sourceLabel === 'string' && body.sourceLabel.trim()
+              ? body.sourceLabel.trim().slice(0, 100)
+              : 'استيراد من الواجهة',
+        });
+        const details = resolveAuthoritativeStaffDetailsForUser(authUser.userId);
+        res.json({
+          ok: true,
+          ...result,
+          rawNames: details.mergedRawNames,
+          referenceRawNames: details.referenceRawNames,
+          auditLog: loadStaffAuditLog(30),
+        });
+      } catch (err) {
+        console.error('[staff/reference/import error]', err);
+        res.status(500).json({
+          error:
+            err instanceof Error && err.message
+              ? err.message
+              : 'تعذّر استيراد قائمة المنتسبين.',
+        });
+      }
+    },
+  );
+
+  // Per-user appearance preferences (synced independently per user in SQLite)
+  router.get('/preferences', requireAuth, (req, res) => {
+    const authUser = getAuthUser(req)!;
+    if (rejectOwnerTampering(req, res, authUser)) return;
+    const saved = loadUserPreferences(authUser.userId);
+    res.json({
+      themeConfig: saved.themeConfig ? sanitizeThemeConfig(saved.themeConfig) : null,
+      updatedAt: saved.updatedAt,
+    });
+  });
+
+  router.put('/preferences', requireAuth, (req, res) => {
+    const authUser = getAuthUser(req)!;
+    if (rejectOwnerTampering(req, res, authUser)) return;
+    const body = (req.body ?? {}) as { themeConfig?: unknown };
+    if (!body.themeConfig || typeof body.themeConfig !== 'object') {
+      res.status(400).json({ error: 'بيانات المظهر غير صالحة.' });
+      return;
+    }
+    const clean = sanitizeThemeConfig(body.themeConfig);
+    const saved = saveUserPreferences(
+      authUser.userId,
+      clean as unknown as Record<string, unknown>,
+    );
+    res.json({
+      ok: true,
+      themeConfig: clean,
+      updatedAt: saved.updatedAt,
     });
   });
 

@@ -17,6 +17,11 @@ import {
   mergeStaffWithPrecedence,
   type StaffMergeConflict,
 } from '../src/lib/userSync.ts';
+import {
+  lookupStaffActorName,
+  recordStaffAuditEntry,
+} from './staffDirectoryService.ts';
+import { parseCanonicalStaffList } from '../src/lib/staffParser.ts';
 
 const USER_SPACES_DIR = resolveSafeDataPath(
   process.env.USER_SPACES_DIR,
@@ -105,18 +110,35 @@ export function loadReferenceStaff(): StoredReferenceStaff {
 export function saveReferenceStaff(
   rawNames: string,
   updatedByUserId = 'system',
+  updatedByName?: string,
 ): StoredReferenceStaff {
-  const db = getDb();
-  const record: StoredReferenceStaff = {
-    rawNames: rawNames.slice(0, MAX_STAFF_CHARS),
-    updatedAt: new Date().toISOString(),
-    updatedBy: updatedByUserId || 'system',
-  };
-  db.prepare(
-    `INSERT OR REPLACE INTO reference_staff (id, raw_names, updated_at, updated_by)
-     VALUES (1, ?, ?, ?)`,
-  ).run(record.rawNames, record.updatedAt, record.updatedBy);
-  return record;
+  const actorId = updatedByUserId || 'system';
+  return withTransaction((db) => {
+    const prevRow = db
+      .prepare(`SELECT raw_names FROM reference_staff WHERE id = 1`)
+      .get() as { raw_names?: string } | undefined;
+    const prevCount = parseCanonicalStaffList(prevRow?.raw_names ?? '').length;
+    const nextRaw = rawNames.slice(0, MAX_STAFF_CHARS);
+    const nextCount = parseCanonicalStaffList(nextRaw).length;
+    const record: StoredReferenceStaff = {
+      rawNames: nextRaw,
+      updatedAt: new Date().toISOString(),
+      updatedBy: actorId,
+    };
+    db.prepare(
+      `INSERT OR REPLACE INTO reference_staff (id, raw_names, updated_at, updated_by)
+       VALUES (1, ?, ?, ?)`,
+    ).run(record.rawNames, record.updatedAt, record.updatedBy);
+    recordStaffAuditEntry(db, {
+      action: 'replace',
+      summary: `اعتماد وحفظ الدليل المرجعي (${nextCount} سجل)`,
+      actorId,
+      actorName: updatedByName,
+      before: { totalCount: prevCount },
+      after: { totalCount: nextCount },
+    });
+    return record;
+  });
 }
 
 // ─────────────────────────────────────────────────────────────────
@@ -183,6 +205,8 @@ export function loadStaffDirectoryFile(): { rawNames: string; updatedAt: string 
 export interface AuthoritativeStaffResolution {
   referenceRawNames: string;
   referenceUpdatedAt: string;
+  referenceUpdatedBy: string;
+  referenceUpdatedByName: string;
   privateNames: string;
   acceptedPrivateNames: string;
   mergedRawNames: string;
@@ -211,6 +235,8 @@ export function resolveAuthoritativeStaffDetailsForUser(
   return {
     referenceRawNames,
     referenceUpdatedAt: ref.updatedAt,
+    referenceUpdatedBy: ref.updatedBy,
+    referenceUpdatedByName: lookupStaffActorName(ref.updatedBy),
     privateNames,
     acceptedPrivateNames: merged.acceptedPrivateRaw,
     mergedRawNames: merged.mergedRaw,
@@ -690,4 +716,46 @@ export function clearUserHistory(userId: string): void {
 
 export function getUserSpacesBaseDir(): string {
   return path.resolve(USER_SPACES_DIR || path.join(DEFAULT_DATA_DIR, 'user-spaces'));
+}
+
+export function loadUserPreferences(userId: string): {
+  themeConfig: Record<string, unknown> | null;
+  updatedAt: string | null;
+} {
+  try {
+    const db = getDb();
+    const row = db
+      .prepare(
+        `SELECT data_json, updated_at FROM user_preferences WHERE owner_id = ?`,
+      )
+      .get(userId) as { data_json?: string; updated_at?: string } | undefined;
+    if (!row || typeof row.data_json !== 'string') {
+      return { themeConfig: null, updatedAt: null };
+    }
+    const parsed = JSON.parse(row.data_json) as { themeConfig?: Record<string, unknown> };
+    return {
+      themeConfig:
+        parsed && typeof parsed.themeConfig === 'object' && parsed.themeConfig !== null
+          ? parsed.themeConfig
+          : null,
+      updatedAt: typeof row.updated_at === 'string' ? row.updated_at : null,
+    };
+  } catch {
+    return { themeConfig: null, updatedAt: null };
+  }
+}
+
+export function saveUserPreferences(
+  userId: string,
+  themeConfig: Record<string, unknown>,
+): { themeConfig: Record<string, unknown>; updatedAt: string } {
+  const nowIso = new Date().toISOString();
+  const payload = { themeConfig };
+  withTransaction((db) => {
+    db.prepare(
+      `INSERT OR REPLACE INTO user_preferences (owner_id, data_json, updated_at)
+       VALUES (?, ?, ?)`,
+    ).run(userId, JSON.stringify(payload), nowIso);
+  });
+  return { themeConfig, updatedAt: nowIso };
 }

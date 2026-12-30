@@ -28,24 +28,47 @@ export const GENERATION_MODEL_CHAIN = [
 ] as const;
 
 export const REQUEST_TIMEOUTS = {
-  perModelMs: 40_000,
-  totalRequestMs: 80_000,
+  perModelMs: 22_000,
+  totalRequestMs: 70_000,
 } as const;
 
 export type ThinkingLevelOption = 'minimal' | 'low' | 'medium' | 'high';
 
 /**
+ * Returns a responsive per-model timeout so a stalled primary attempt
+ * fails over promptly to fast/fallback models instead of hanging 40s.
+ */
+export function getPerModelTimeoutMs(
+  model: string,
+  thinking: ThinkingLevelOption,
+): number {
+  if (/flash-lite/i.test(model)) {
+    return 16_000;
+  }
+  if (/helium/i.test(model)) {
+    return thinking === 'medium' || thinking === 'high' ? 20_000 : 18_000;
+  }
+  return 26_000;
+}
+
+/**
  * Resolves the safe thinking level for the selected model.
- * Automatically downgrades MINIMAL to LOW on gemini-4-* models where MINIMAL is unsupported.
+ * Automatically downgrades MINIMAL to LOW on gemini-4-* models where MINIMAL is unsupported,
+ * and steps down MEDIUM on fallback attempts after a slower primary attempt.
  */
 export function resolveThinkingLevel(
   model: string,
   desired: ThinkingLevelOption,
+  attemptIndex = 0,
 ): ThinkingLevelOption {
-  if (/^gemini-4-/i.test(model) && desired === 'minimal') {
+  let effective = desired;
+  if (attemptIndex > 0 && effective === 'medium') {
+    effective = 'low';
+  }
+  if (/^gemini-4-/i.test(model) && effective === 'minimal') {
     return 'low';
   }
-  return desired;
+  return effective;
 }
 
 export const BODY_LIMITS = {

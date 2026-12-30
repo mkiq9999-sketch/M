@@ -26,10 +26,10 @@ export function AnalogClock({ clockOffsetMs = 0 }: AnalogClockProps) {
   const hourDeg = hours * 30 + minutes * 0.5;
 
   return (
-    <div className="mx-4 my-3 flex flex-col items-center gap-2 rounded-2xl border border-line bg-canvas p-3.5 shadow-xs">
-      <div className="relative h-28 w-28 rounded-full border-2 border-accent/40 bg-surface shadow-inner flex items-center justify-center">
+    <div className="mx-3 mt-3 flex flex-col items-center gap-2 rounded-xl border border-line bg-canvas p-3">
+      <div className="relative flex h-24 w-24 items-center justify-center rounded-full border border-line bg-surface">
         {/* Clock center pin */}
-        <div className="absolute z-20 h-2 w-2 rounded-full bg-accent" />
+        <div className="absolute z-20 h-1.5 w-1.5 rounded-full bg-accent" />
 
         {/* Hour markers (12 ticks) */}
         {Array.from({ length: 12 }).map((_, i) => {
@@ -43,8 +43,8 @@ export function AnalogClock({ clockOffsetMs = 0 }: AnalogClockProps) {
             >
               <div
                 className={`${
-                  isQuarter ? 'h-2.5 w-1 bg-rock' : 'h-1.5 w-0.5 bg-ink-muted/70'
-                } rounded-full mt-1`}
+                  isQuarter ? 'h-2 w-0.5 bg-rock' : 'h-1 w-0.5 bg-ink-muted/60'
+                } mt-1 rounded-full`}
               />
             </div>
           );
@@ -52,42 +52,42 @@ export function AnalogClock({ clockOffsetMs = 0 }: AnalogClockProps) {
 
         {/* Hour Hand */}
         <div
-          className="absolute bottom-1/2 left-1/2 z-10 w-1.5 origin-bottom rounded-full bg-rock transition-transform duration-75"
+          className="absolute bottom-1/2 left-1/2 z-10 w-1 origin-bottom rounded-full bg-rock"
           style={{
-            height: '28px',
-            marginLeft: '-0.75px',
+            height: '22px',
+            marginLeft: '-0.5px',
             transform: `rotate(${hourDeg}deg)`,
           }}
         />
 
         {/* Minute Hand */}
         <div
-          className="absolute bottom-1/2 left-1/2 z-10 w-1 origin-bottom rounded-full bg-accent transition-transform duration-75"
+          className="absolute bottom-1/2 left-1/2 z-10 w-0.5 origin-bottom rounded-full bg-accent"
           style={{
-            height: '36px',
-            marginLeft: '-0.5px',
+            height: '30px',
+            marginLeft: '-0.25px',
             transform: `rotate(${minuteDeg}deg)`,
           }}
         />
 
         {/* Second Hand */}
         <div
-          className="absolute bottom-1/2 left-1/2 z-15 w-0.5 origin-bottom rounded-full bg-danger-ink transition-transform duration-75"
+          className="absolute bottom-1/2 left-1/2 z-15 w-px origin-bottom rounded-full bg-danger-ink"
           style={{
-            height: '40px',
-            marginLeft: '-0.25px',
+            height: '34px',
+            marginLeft: '-0.5px',
             transform: `rotate(${secondDeg}deg)`,
           }}
         />
       </div>
 
       <div className="text-center">
-        <span className="block text-[12.5px] font-bold text-rock">
-          توقيت بغداد المحلي
+        <span className="block text-[11.5px] font-medium text-ink-muted">
+          توقيت بغداد
         </span>
         <span
           dir="ltr"
-          className="mt-0.5 block font-mono text-[13.5px] font-extrabold text-accent"
+          className="mt-0.5 block font-mono text-[12.5px] font-semibold text-rock tabular-nums"
         >
           {String(baghdad.hour).padStart(2, '0')}:
           {String(baghdad.minute).padStart(2, '0')}:

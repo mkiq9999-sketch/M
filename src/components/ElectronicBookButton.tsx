@@ -77,21 +77,19 @@ export function ElectronicBookButton({
         disabled={busy}
         data-testid="electronic-book-link-sidebar"
         aria-label="إنشاء كتاب إلكتروني — ينسخ النص النهائي ويفتح الموقع في تبويب جديد"
-        className={`nav-item-3d group flex min-h-[54px] w-full items-center justify-between gap-2 px-4 py-2.5 text-right text-[16px] font-bold disabled:opacity-60 ${className}`}
+        className={`nav-item-3d group flex h-10 w-full items-center justify-between gap-2 px-3 text-right text-[14px] font-medium disabled:opacity-60 ${className}`}
       >
-        <div className="flex min-w-0 items-center gap-3.5">
-          <span className="icon-badge flex h-10 w-10 shrink-0 items-center justify-center rounded-xl transition-transform duration-150 group-hover:scale-110">
-            {busy ? (
-              <Loader2 className="h-5.5 w-5.5 animate-spin" strokeWidth={2.05} />
-            ) : (
-              <FilePlus2 className="h-5.5 w-5.5" strokeWidth={2.05} />
-            )}
-          </span>
+        <span className="flex min-w-0 items-center gap-2.5">
+          {busy ? (
+            <Loader2 className="h-[18px] w-[18px] shrink-0 animate-spin text-accent" strokeWidth={1.9} />
+          ) : (
+            <FilePlus2 className="h-[18px] w-[18px] shrink-0 text-ink-muted group-hover:text-accent" strokeWidth={1.85} />
+          )}
           <span className="truncate">إنشاء كتاب إلكتروني</span>
-        </div>
+        </span>
         <ExternalLink
-          className="h-4 w-4 shrink-0 text-ink-muted transition-colors group-hover:text-accent"
-          strokeWidth={2}
+          className="h-3.5 w-3.5 shrink-0 text-ink-muted transition-colors group-hover:text-accent"
+          strokeWidth={1.9}
         />
       </button>
     );

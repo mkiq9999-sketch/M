@@ -32,7 +32,7 @@ export const LEAVE_BALANCE_OPTIONS: string[] = [
  * records, plus the explicitly requested "ساعات" option.
  */
 export const AFFILIATION_TYPE_OPTIONS: readonly string[] = [
-  'ملاك',
+  'ملاك دائم',
   'عقد',
   'عقد تشغيلي',
   'قطعة',
@@ -42,6 +42,13 @@ export const AFFILIATION_TYPE_OPTIONS: readonly string[] = [
   'إعارة',
   'تكليف',
 ];
+
+export function normalizeAffiliationType(value: string): string {
+  const trimmed = String(value ?? '').trim();
+  if (!trimmed) return '';
+  if (trimmed === 'ملاك') return 'ملاك دائم';
+  return trimmed;
+}
 
 /**
  * Job title options drawn from existing app records and department roles.
@@ -268,7 +275,7 @@ export function buildLeaveTableValues(table: LeaveTableData): string[] {
   return [
     table.employeeId.trim() || '—',
     table.jobTitle.trim() || '—',
-    table.affiliationType.trim() || '—',
+    normalizeAffiliationType(table.affiliationType) || '—',
     formatLeaveBalanceDisplay(table.regularBalance),
     formatLeaveBalanceDisplay(table.unpaidBalance),
     formatLeaveBalanceDisplay(table.sickBalance),

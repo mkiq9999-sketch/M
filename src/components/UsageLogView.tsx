@@ -37,9 +37,9 @@ export function UsageLogView({
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h1 className="text-[24px] font-bold text-ink">السجل المحفوظ</h1>
-          <p className="mt-1 text-[14.5px] text-ink-muted">
-            الحد الأقصى {MAX_HISTORY_ITEMS} عنصراً لكل مستخدم — يُحذف الأقدم تلقائياً مع إبقاء النسخة الاحتياطية.
+          <h1 className="text-[22px] font-bold text-rock">السجل</h1>
+          <p className="secondary-hint mt-1 text-[13.5px] text-ink-muted">
+            يحفظ آخر {MAX_HISTORY_ITEMS} عملية لكل مستخدم مع نسخة احتياطية للاستعادة.
           </p>
         </div>
 

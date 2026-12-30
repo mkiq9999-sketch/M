@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Menu, Sun, Moon, User, Palette } from 'lucide-react';
+import { Menu, Moon, Palette, Settings, Sun } from 'lucide-react';
 import type { ActiveView } from '../types';
 import { HeaderShareInstallButton } from './HeaderShareInstallButton';
 
@@ -12,17 +12,17 @@ interface HeaderProps {
 }
 
 const VIEW_TITLES: Record<ActiveView, string> = {
-  compose: 'مساحة العمل والمحادثة الإدارية',
-  leaves: 'قسم الإجازات',
-  outgoingAction: 'قسم عمل صادر',
-  bookTemplates: 'قوالب الكتب الديناميكية',
-  staff: 'إدارة البيانات (المنتسبون والمراجع وعجلات القسم)',
-  memory: 'الذاكرة الذكية',
-  templates: 'القوالب الإدارية',
-  knowledge: 'قاعدة المعرفة',
-  log: 'السجل المحفوظ',
+  compose: 'مساحة العمل',
+  leaves: 'الإجازات',
+  outgoingAction: 'عمل صادر',
+  bookTemplates: 'قوالب الكتب',
+  staff: 'إدارة البيانات',
+  memory: 'الذاكرة',
+  templates: 'النماذج',
+  knowledge: 'المراجع',
+  log: 'السجل',
   theme: 'تخصيص المظهر',
-  settings: 'الإعدادات وتخصيص المظهر',
+  settings: 'الإعدادات',
 };
 
 export function Header({
@@ -54,42 +54,47 @@ export function Header({
   }, []);
 
   return (
-    <header className="no-print sticky top-0 z-30 flex h-[80px] shrink-0 items-center justify-between border-b-2 border-line bg-surface/95 px-5 backdrop-blur-md sm:px-8">
-      {/* Right side: Hamburger toggle + View title + Share/PWA button */}
-      <div className="flex items-center gap-4">
+    <header className="no-print sticky top-0 z-30 flex h-16 shrink-0 items-center justify-between gap-3 border-b border-line bg-surface/95 px-4 backdrop-blur-sm sm:px-6">
+      {/* Right side: menu toggle + concise title */}
+      <div className="flex min-w-0 items-center gap-3">
         <button
           type="button"
           onClick={onOpenSidebar}
-          className="btn-secondary flex h-12 w-12 items-center justify-center md:hidden"
+          className="icon-btn-tactile flex h-10 w-10 shrink-0 items-center justify-center rounded-xl md:hidden"
           aria-label="فتح القائمة الجانبية"
         >
-          <Menu className="h-6 w-6" strokeWidth={2.1} />
+          <Menu className="h-[22px] w-[22px]" strokeWidth={2.4} />
         </button>
 
-        <div className="flex flex-col">
-          <div className="flex items-center gap-2.5">
-            <span className="text-[19px] font-bold text-rock sm:text-[22px]">
-              {VIEW_TITLES[activeView] || 'مساحة العمل'}
+        <div className="flex min-w-0 items-baseline gap-2.5">
+          <h2 className="truncate text-[18px] font-bold text-rock sm:text-[19.5px]">
+            {VIEW_TITLES[activeView] || 'مساحة العمل'}
+          </h2>
+          {clockText && (
+            <span className="secondary-hint hidden shrink-0 font-mono text-[12.5px] text-ink-muted tabular-nums sm:inline">
+              {clockText}
             </span>
-            <HeaderShareInstallButton />
-          </div>
-          <span className="text-[13px] font-medium text-ink-muted">
-            سَديد — المساعد الإداري الذكي
-            {clockText ? ` · ${clockText}` : ''}
-          </span>
+          )}
         </div>
+
+        <HeaderShareInstallButton />
       </div>
 
-      {/* Left side actions */}
-      <div className="flex items-center gap-2.5 sm:gap-3">
+      {/* Left side actions (kept at top) */}
+      <div className="flex shrink-0 items-center gap-2">
         <button
           type="button"
-          onClick={() => onSelectView('settings')}
-          title="تخصيص المظهر والإعدادات"
-          aria-label="تخصيص المظهر والإعدادات"
-          className="btn-secondary flex h-12 w-12 items-center justify-center"
+          onClick={() => onSelectView('theme')}
+          title="تخصيص المظهر"
+          aria-label="تخصيص المظهر"
+          aria-current={activeView === 'theme' ? 'page' : undefined}
+          className={`flex h-10 w-10 items-center justify-center rounded-xl transition-all ${
+            activeView === 'theme'
+              ? 'nav-item-3d-active'
+              : 'icon-btn-tactile'
+          }`}
         >
-          <Palette className="h-6 w-6" strokeWidth={2} />
+          <Palette className="h-[21px] w-[21px]" strokeWidth={2.35} />
         </button>
 
         <button
@@ -97,12 +102,12 @@ export function Header({
           onClick={onToggleTheme}
           title={isDark ? 'الوضع النهاري' : 'الوضع الليلي'}
           aria-label={isDark ? 'التبديل إلى الوضع النهاري' : 'التبديل إلى الوضع الليلي'}
-          className="btn-secondary flex h-12 w-12 items-center justify-center"
+          className="icon-btn-tactile flex h-10 w-10 items-center justify-center rounded-xl"
         >
           {isDark ? (
-            <Sun className="h-6 w-6" strokeWidth={2} />
+            <Sun className="h-[21px] w-[21px]" strokeWidth={2.35} />
           ) : (
-            <Moon className="h-6 w-6" strokeWidth={2} />
+            <Moon className="h-[21px] w-[21px]" strokeWidth={2.35} />
           )}
         </button>
 
@@ -111,9 +116,14 @@ export function Header({
           onClick={() => onSelectView('settings')}
           title="الإعدادات"
           aria-label="الإعدادات"
-          className="btn-secondary flex h-12 w-12 items-center justify-center"
+          aria-current={activeView === 'settings' ? 'page' : undefined}
+          className={`flex h-10 w-10 items-center justify-center rounded-xl transition-all ${
+            activeView === 'settings'
+              ? 'nav-item-3d-active'
+              : 'icon-btn-tactile'
+          }`}
         >
-          <User className="h-6 w-6" strokeWidth={2} />
+          <Settings className="h-[21px] w-[21px]" strokeWidth={2.35} />
         </button>
       </div>
     </header>

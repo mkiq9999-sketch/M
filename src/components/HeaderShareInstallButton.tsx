@@ -93,9 +93,9 @@ export const HeaderShareInstallButton: React.FC = () => {
         title="مشاركة التطبيق وتثبيته"
         aria-label="مشاركة التطبيق وتثبيته"
         aria-expanded={open}
-        className="flex h-8 w-8 items-center justify-center rounded-lg border border-line/60 bg-surface/80 text-ink-muted shadow-xs transition-colors hover:border-accent hover:bg-accent-soft hover:text-accent focus:outline-none focus:ring-2 focus:ring-accent/30 sm:h-9 sm:w-9"
+        className="icon-btn-tactile flex h-9 w-9 items-center justify-center rounded-xl focus:outline-none focus:ring-2 focus:ring-accent/30 sm:h-10 sm:w-10"
       >
-        <Share2 className="h-4 w-4 shrink-0 transition-transform hover:scale-105" strokeWidth={2.2} />
+        <Share2 className="h-5 w-5 shrink-0" strokeWidth={2.35} />
       </button>
 
       {/* Compact Popover Dropdown */}

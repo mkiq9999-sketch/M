@@ -18,9 +18,16 @@ import {
   proofreadArabicOutput,
   proofreadGeneratedLetter,
 } from '../../src/lib/arabicProofreader.ts';
+import { tryLocalFastPath } from '../../src/lib/localFastPath.ts';
+import { evaluateOutputQuality } from '../../src/lib/qualityEvaluator.ts';
 import { runCentralVerificationGate } from '../../src/lib/verificationGate.ts';
 import { getAuthUser, requireAuth, requirePermission } from '../auth.ts';
 import { REQUEST_TIMEOUTS, type ThinkingLevelOption } from '../config.ts';
+import {
+  getActiveLearningContextForUser,
+  getLearningCacheVersion,
+  incrementLearnedRuleUsage,
+} from '../learningStore.ts';
 import { generateRateLimiter } from '../middleware.ts';
 import { canReadResource } from '../permissions.ts';
 import {
@@ -38,6 +45,11 @@ import {
   getGenAIClient,
   parseModelResponse,
 } from '../services/generation.ts';
+import {
+  buildResponseCacheKey,
+  getCachedResponse,
+  setCachedResponse,
+} from '../services/perfCache.ts';
 import {
   getActiveUserMemoryForGeneration,
   resolveAuthoritativeStaffForUser,
@@ -224,6 +236,7 @@ export function createGenerateRouter(): Router {
           return;
         }
 
+        const tAnalysisStart = Date.now();
         const staffScanText =
           intent === 'followup' && previousLetter
             ? `${effectiveRequest}\n${previousLetter}`
@@ -235,34 +248,134 @@ export function createGenerateRouter(): Router {
           internalTask === 'cliche_search' ||
           internalTask === 'clarification_needed' ||
           intent === 'question';
+        const isPureFix = internalTask === 'fix' && intent === 'fix';
+        const learningCtx = getActiveLearningContextForUser(authUser.userId);
+        const analysisMs = Date.now() - tAnalysisStart;
 
-        const staffReport = isGeneral
-          ? {
-              matches: [],
-              confirmedMatches: [],
-              ambiguousMatches: [],
-              duplicateMatches: [],
-              promptBlock: '',
-            }
-          : resolveStaffMentions(staffScanText, rawNames);
+        // Fast-path check for vehicle/staff lookups, simple clichés, clean text, and unambiguous deterministic fixes
+        const needsVehiclesForLookup =
+          isGeneral && /(?:عجل[ةه]|سيار[ةه]|لوح[ةه]|مرقم[ةه])/.test(userRequest);
+        const shouldLoadVehiclesEarly =
+          needsVehiclesForLookup ||
+          (!isGeneral &&
+            !isPureFix &&
+            /(?:عجل[ةه]|سيار[ةه]|سائق|ايفاد|إيفاد|باص|كوستر|ستاركس|مركبه|مرقم[ةه])/.test(
+              `${userRequest} ${previousLetter}`.replace(/[أإآا]/g, 'ا').replace(/ة/g, 'ه'),
+            ));
 
+        const tVehStart = Date.now();
+        const accessibleVehicles = shouldLoadVehiclesEarly
+          ? loadVehicles().filter((v) => canReadResource(authUser, v, 'vehicles'))
+          : [];
+        const vehicleMs = Date.now() - tVehStart;
+
+        const tLocalStart = Date.now();
+        const fastPath = tryLocalFastPath({
+          userRequest,
+          internalTask,
+          mappedIntent: intent,
+          rawNames,
+          vehicles: accessibleVehicles,
+          learnedReplacements: learningCtx.replacements,
+        });
+        const localMs = Date.now() - tLocalStart;
+
+        if (fastPath) {
+          if (fastPath.appliedLearnedRuleIds.length > 0) {
+            incrementLearnedRuleUsage(fastPath.appliedLearnedRuleIds);
+          }
+          const totalMs = Date.now() - startedAt;
+          console.log(
+            `[api/generate] fast-path req=${requestId} route=${fastPath.route} score=${fastPath.qualityScore} totalMs=${totalMs}`,
+          );
+          res.json({
+            reply: fastPath.reply,
+            summary: fastPath.summary,
+            isGeneralQuestion: fastPath.isGeneralQuestion,
+            intent: fastPath.intent,
+            modelUsed: fastPath.route,
+            detectedCategory: requestAnalysis.domain,
+            detectedType: requestAnalysis.detectedType,
+            usedIds: [],
+            usedExamples: [],
+            memoryUsed: fastPath.appliedLearnedRuleIds.length > 0,
+            matchedStaff: [],
+            verification: {
+              status: 'passed',
+              passed: true,
+              retried: false,
+              repaired: false,
+              reverified: false,
+              autoRepairs: [],
+              issues: [],
+              warnings: fastPath.warnings,
+            },
+            dateInfo: {
+              now: dateReport.now,
+              summaryLine: '',
+              hasAmbiguity: dateReport.hasAmbiguity,
+              hasConflict: dateReport.hasConflict,
+              hasInvalidDate: dateReport.hasInvalidDate,
+              expressions: dateReport.expressions,
+              dispatch: null,
+            },
+            requestAnalysis: requestAnalysisSummary,
+            qualityScore: fastPath.qualityScore,
+            metrics: {
+              analysisMs,
+              retrievalMs: 0,
+              staffMs: 0,
+              vehicleMs,
+              localMs,
+              llmMs: 0,
+              verifyMs: 0,
+              totalMs,
+              route: fastPath.route,
+            },
+          });
+          return;
+        }
+
+        const tStaffStart = Date.now();
+        const staffReport =
+          isGeneral || isPureFix
+            ? {
+                matches: [],
+                confirmedMatches: [],
+                ambiguousMatches: [],
+                duplicateMatches: [],
+                promptBlock: '',
+              }
+            : resolveStaffMentions(staffScanText, rawNames);
+        const staffMs = Date.now() - tStaffStart;
+
+        const tRetStart = Date.now();
         const retrievalQuery =
           intent === 'followup' && previousLetter
             ? `${previousLetter.slice(0, 400)} ${effectiveRequest}`
             : effectiveRequest;
-        const retrieval = retrieveTemplatesForRequest(
-          retrievalQuery,
-          intent,
-          EXAMPLES,
-          PATTERNS,
-          memory,
-          6,
-        );
+        const retrieval = isPureFix
+          ? {
+              intent,
+              qcat: null,
+              effCat: null,
+              qtype: 'تصحيح',
+              picked: [],
+              patternPhrases: [],
+              patternCount: 0,
+              examplesPromptBlock: '',
+              memoryPromptBlock: '',
+            }
+          : retrieveTemplatesForRequest(
+              retrievalQuery,
+              intent,
+              EXAMPLES,
+              PATTERNS,
+              memory,
+              6,
+            );
+        const retrievalMs = Date.now() - tRetStart;
 
-        const accessibleVehicles =
-          isGeneral || internalTask === 'fix'
-            ? []
-            : loadVehicles().filter((v) => canReadResource(authUser, v, 'vehicles'));
         const vehicleScanText =
           intent === 'followup' && previousLetter
             ? `${effectiveRequest}\n${previousLetter}`
@@ -395,6 +508,41 @@ export function createGenerateRouter(): Router {
           ? buildPositionReportPromptBlock(positionScope, positionDate)
           : '';
 
+        const staffHash = crypto
+          .createHash('sha1')
+          .update(rawNames.slice(0, 1200) + ':' + rawNames.length)
+          .digest('hex')
+          .slice(0, 10);
+        const cacheKey = buildResponseCacheKey({
+          userId: authUser.userId,
+          task: `${internalTask}:${intent}`,
+          requestText: effectiveRequest,
+          previousLetter,
+          learningVersion: getLearningCacheVersion(),
+          staffHash,
+          vehicleCount: accessibleVehicles.length,
+        });
+        const cachedPayload = getCachedResponse<Record<string, unknown>>(cacheKey);
+        if (cachedPayload) {
+          const totalMs = Date.now() - startedAt;
+          console.log(`[api/generate] cache-hit req=${requestId} totalMs=${totalMs}`);
+          res.json({
+            ...cachedPayload,
+            metrics: {
+              analysisMs,
+              retrievalMs,
+              staffMs,
+              vehicleMs,
+              localMs,
+              llmMs: 0,
+              verifyMs: 0,
+              totalMs,
+              route: 'response-cache',
+            },
+          });
+          return;
+        }
+
         const promptSections = buildGenerationUserPrompt({
           internalTask,
           intent,
@@ -408,28 +556,79 @@ export function createGenerateRouter(): Router {
           history,
           threadAnalysis,
           userRequest,
+          learnedStylePromptBlock: learningCtx.stylePromptBlock,
         });
 
         const ai = getGenAIClient();
+        const needsMediumThinking =
+          internalTask === 'incoming_analysis' ||
+          (requestAnalysis.multiGoal && effectiveRequest.length > 320);
         const desiredThinking: ThinkingLevelOption =
-          internalTask === 'fix' || isGeneral ? 'minimal' : 'medium';
+          internalTask === 'fix' || isGeneral
+            ? 'minimal'
+            : needsMediumThinking
+              ? 'medium'
+              : 'low';
 
-        const primaryResult = await generateWithFallbackChain(
-          ai,
-          promptSections,
-          system,
-          desiredThinking,
-          { requestId, deadlineAt, isAborted, parentSignal: clientController.signal },
-        );
+        const tLlmStart = Date.now();
+        let rawReply = '';
+        let modelUsed = '';
+        let degraded = false;
 
-        const rawReply = primaryResult.text;
-        const modelUsed = primaryResult.modelUsed;
+        try {
+          const primaryResult = await generateWithFallbackChain(
+            ai,
+            promptSections,
+            system,
+            desiredThinking,
+            { requestId, deadlineAt, isAborted, parentSignal: clientController.signal },
+          );
+          rawReply = primaryResult.text;
+          modelUsed = primaryResult.modelUsed;
+        } catch (llmErr) {
+          // Graceful safe local fallback ONLY for pure fix tasks so user text is never lost on 503/timeout
+          if (isPureFix && !isAborted()) {
+            const fallbackReport = proofreadArabicOutput(userRequest, {
+              mode: 'free_text',
+              learnedReplacements: learningCtx.replacements,
+              addTerminalPunctuation: false,
+            });
+            rawReply = fallbackReport.text;
+            modelUsed = 'local-fix-fallback';
+            degraded = true;
+            console.warn(
+              `[api/generate] degraded local fix fallback req=${requestId}:`,
+              llmErr instanceof Error ? llmErr.message : String(llmErr),
+            );
+          } else {
+            throw llmErr;
+          }
+        }
+        const llmMs = Date.now() - tLlmStart;
+
         if (!rawReply) {
           res.status(502).json({ error: 'لم يصل نص من الخدمة. يرجى المحاولة مرة أخرى.' });
           return;
         }
 
-        let parsed = parseModelResponse(rawReply, intent, internalTask);
+        let parsed = degraded
+          ? { body: rawReply, summary: 'تم التدقيق محلياً مؤقتاً لتعذّر الاتصال بالخدمة.', isGeneralQuestion: false }
+          : parseModelResponse(rawReply, intent, internalTask);
+
+        // Apply active learned replacements cleanly after LLM output on fix/refine tasks
+        let learnedIdsApplied: string[] = [];
+        if (learningCtx.replacements.length > 0 && (intent === 'fix' || intent === 'refine')) {
+          const lrReport = proofreadArabicOutput(parsed.body, {
+            mode: intent === 'fix' ? 'free_text' : 'letter',
+            learnedReplacements: learningCtx.replacements,
+            addTerminalPunctuation: false,
+          });
+          if (!lrReport.revertedForSafety && lrReport.appliedLearnedRuleIds.length > 0) {
+            parsed = { ...parsed, body: lrReport.text };
+            learnedIdsApplied = lrReport.appliedLearnedRuleIds;
+            incrementLearnedRuleUsage(learnedIdsApplied);
+          }
+        }
 
         let verification = verifyAssistantOutput({
           intent,
@@ -564,6 +763,7 @@ export function createGenerateRouter(): Router {
           );
         }
 
+        const tVerifyStart = Date.now();
         // Mandatory Central Verification Gate (safe auto-repair + re-verification on exact final output)
         const finalGate = runCentralVerificationGate({
           source: 'gemini',
@@ -603,20 +803,30 @@ export function createGenerateRouter(): Router {
           new Set([...proofreadWarnings, ...finalGate.warnings]),
         );
 
+        const qualityEval = evaluateOutputQuality({
+          intent,
+          originalInput: effectiveRequest,
+          outputText: parsed.body,
+          isGeneralQuestion: parsed.isGeneralQuestion,
+        });
+        const verifyMs = Date.now() - tVerifyStart;
+        const totalMs = Date.now() - startedAt;
+
         console.log(
-          `[api/generate] done req=${requestId} model=${modelUsed} intent=${intent} gate=${finalGate.status} repaired=${finalGate.repaired} reverified=${finalGate.reverified} elapsedMs=${Date.now() - startedAt} retried=${retried}`,
+          `[api/generate] done req=${requestId} model=${modelUsed} intent=${intent} gate=${finalGate.status} quality=${qualityEval.score} repaired=${finalGate.repaired} llmMs=${llmMs} totalMs=${totalMs} retried=${retried}`,
         );
 
         if (res.headersSent || clientClosed) {
           return;
         }
 
-        res.json({
+        const responsePayload = {
           reply: parsed.body,
           summary: finalSummary,
           isGeneralQuestion: parsed.isGeneralQuestion,
           intent,
           modelUsed,
+          degraded,
           detectedCategory: retrieval.effCat,
           detectedType: retrieval.qtype,
           usedIds: retrieval.picked.map((p) => p.item.id),
@@ -628,7 +838,7 @@ export function createGenerateRouter(): Router {
             catMatch: p.catMatch,
             source: p.item.source || 'نموذج',
           })),
-          memoryUsed: Boolean(retrieval.memoryPromptBlock),
+          memoryUsed: Boolean(retrieval.memoryPromptBlock) || learnedIdsApplied.length > 0,
           matchedStaff: staffReport.matches.map((m) => ({
             queryPhrase: m.queryPhrase,
             status: m.status,
@@ -660,7 +870,25 @@ export function createGenerateRouter(): Router {
             dispatch: dateReport.dispatch,
           },
           requestAnalysis: requestAnalysisSummary,
-        });
+          qualityScore: qualityEval.score,
+          metrics: {
+            analysisMs,
+            retrievalMs,
+            staffMs,
+            vehicleMs,
+            localMs,
+            llmMs,
+            verifyMs,
+            totalMs,
+            route: degraded ? 'local-fix-fallback' : `llm:${desiredThinking}`,
+          },
+        };
+
+        if (!degraded && finalGate.passed && qualityEval.passed) {
+          setCachedResponse(cacheKey, responsePayload);
+        }
+
+        res.json(responsePayload);
       } catch (err: unknown) {
         const message = err instanceof Error ? err.message : String(err);
         const code =

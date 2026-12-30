@@ -22,12 +22,30 @@ import { processFinancialAmountsInText } from './financialAmounts';
 
 export type ProofreadMode = 'auto' | 'letter' | 'free_text' | 'general';
 
+export type ProofreadErrorType =
+  | 'spelling'
+  | 'grammar'
+  | 'deduplication'
+  | 'punctuation'
+  | 'phonetic'
+  | 'titles'
+  | 'financial'
+  | 'learned';
+
+export interface LearnedReplacementRule {
+  ruleId: string;
+  source: string;
+  target: string;
+  rationale?: string;
+}
+
 export interface ProofreadOptions {
   mode?: ProofreadMode;
   protectedValues?: string[];
   preserveTemplateStructure?: boolean;
   addTerminalPunctuation?: boolean;
   stripTrailingPunctuation?: boolean;
+  learnedReplacements?: ReadonlyArray<LearnedReplacementRule>;
 }
 
 export interface ProofreadReport {
@@ -35,6 +53,8 @@ export interface ProofreadReport {
   changed: boolean;
   revertedForSafety: boolean;
   appliedRules: string[];
+  errorTypes: ProofreadErrorType[];
+  appliedLearnedRuleIds: string[];
   protectedCount: number;
   warnings: string[];
 }
@@ -752,6 +772,147 @@ const SINGLE_WORD_CORRECTIONS: ReadonlyArray<[string, string, string]> = [
   ['الصيغه', 'الصيغة', 'التاء المربوطة'],
   ['كليشه', 'كليشة', 'التاء المربوطة'],
   ['الكليشه', 'الكليشة', 'التاء المربوطة'],
+
+  // Expanded unambiguous Iraqi administrative & phonetic dictation corrections
+  ['مباشرت', 'مباشرة', 'التاء المربوطة'],
+  ['المباشرت', 'المباشرة', 'التاء المربوطة'],
+  ['موافقت', 'موافقة', 'التاء المربوطة'],
+  ['مشاركت', 'مشاركة', 'التاء المربوطة'],
+  ['متابعت', 'متابعة', 'التاء المربوطة'],
+  ['احالت', 'إحالة', 'همزة وتاء مربوطة'],
+  ['اضافت', 'إضافة', 'همزة وتاء مربوطة'],
+  ['تجهيس', 'تجهيز', 'إملاء صوتي'],
+  ['التجهيس', 'التجهيز', 'إملاء صوتي'],
+  ['اسعار', 'أسعار', 'همزة القطع'],
+  ['الاسعار', 'الأسعار', 'همزة القطع'],
+  ['اسعارها', 'أسعارها', 'همزة القطع'],
+  ['الينا', 'إلينا', 'همزة القطع'],
+  ['اليها', 'إليها', 'همزة القطع'],
+  ['اليهم', 'إليهم', 'همزة القطع'],
+  ['اليكم', 'إليكم', 'همزة القطع'],
+  ['باالسرعه', 'بالسرعة', 'تصحيح إملائي'],
+  ['السرعه', 'السرعة', 'التاء المربوطة'],
+  ['الممكنه', 'الممكنة', 'التاء المربوطة'],
+  ['باعمال', 'بأعمال', 'همزة القطع'],
+  ['بأمر', 'بأمر', 'سليم'],
+  ['الامر', 'الأمر', 'همزة القطع'],
+  ['القران', 'القرآن', 'الهمزة الممدودة'],
+  ['سيانه', 'صيانة', 'إملاء صوتي'],
+  ['السيانه', 'الصيانة', 'إملاء صوتي'],
+  ['تزويت', 'تزويد', 'إملاء صوتي'],
+  ['تعديلها', 'تعديلها', 'سليم'],
+  ['ازالة', 'إزالة', 'همزة القطع'],
+  ['ازاله', 'إزالة', 'همزة وتاء مربوطة'],
+  ['ابراز', 'إبراز', 'همزة القطع'],
+  ['اقرار', 'إقرار', 'همزة القطع'],
+  ['اثبات', 'إثبات', 'همزة القطع'],
+  ['اتلاف', 'إتلاف', 'همزة القطع'],
+  ['اهمال', 'إهمال', 'همزة القطع'],
+  ['موهل', 'مؤهل', 'إملاء الهمزة'],
+  ['مؤهل', 'مؤهل', 'سليم'],
+  ['مومن', 'مؤمن', 'إملاء الهمزة'],
+  ['فيئات', 'فئات', 'إملاء الهمزة'],
+  ['اجرآت', 'إجراءات', 'إملاء الهمزة'],
+  ['اجرأت', 'إجراءات', 'إملاء الهمزة'],
+  ['انجازه', 'إنجازه', 'همزة القطع'],
+  ['اتفاقيه', 'اتفاقية', 'التاء المربوطة'],
+  ['الاتفاقيه', 'الاتفاقية', 'التاء المربوطة'],
+  ['تغطيه', 'تغطية', 'التاء المربوطة'],
+  ['استفاده', 'استفادة', 'التاء المربوطة'],
+  ['الاستفاده', 'الاستفادة', 'التاء المربوطة'],
+  ['معرفه', 'معرفة', 'التاء المربوطة'],
+  ['مخاطبه', 'مخاطبة', 'التاء المربوطة'],
+  ['مطابقه', 'مطابقة', 'التاء المربوطة'],
+  ['مقارنه', 'مقارنة', 'التاء المربوطة'],
+  ['موازنه', 'موازنة', 'التاء المربوطة'],
+  ['تسعيره', 'تسعيرة', 'التاء المربوطة'],
+  ['التسعيره', 'التسعيرة', 'التاء المربوطة'],
+  ['المنجزه', 'المنجزة', 'التاء المربوطة'],
+  ['المقدمه', 'المقدمة', 'التاء المربوطة'],
+  ['المطلوبه', 'المطلوبة', 'التاء المربوطة'],
+  ['المستحقه', 'المستحقة', 'التاء المربوطة'],
+  ['المصروفه', 'المصروفة', 'التاء المربوطة'],
+  ['المتبقيه', 'المتبقية', 'التاء المربوطة'],
+  ['الموقعه', 'الموقعة', 'التاء المربوطة'],
+  ['المختومه', 'المختومة', 'التاء المربوطة'],
+  ['المؤرخه', 'المؤرخة', 'التاء المربوطة'],
+  ['المعتاده', 'المعتادة', 'التاء المربوطة'],
+  ['المخصصه', 'المخصصة', 'التاء المربوطة'],
+  ['الفوريه', 'الفورية', 'التاء المربوطة'],
+  ['العاجله', 'العاجلة', 'التاء المربوطة'],
+  ['الطارئه', 'الطارئة', 'التاء المربوطة'],
+  ['التنفيذيه', 'التنفيذية', 'التاء المربوطة'],
+  ['الرئاسيه', 'الرئاسية', 'التاء المربوطة'],
+  ['جديده', 'جديدة', 'التاء المربوطة'],
+  ['الجديده', 'الجديدة', 'التاء المربوطة'],
+  ['اعضاء', 'أعضاء', 'همزة القطع'],
+  ['الاعضاء', 'الأعضاء', 'همزة القطع'],
+  ['ايجار', 'إيجار', 'همزة القطع'],
+  ['الايجار', 'الإيجار', 'همزة القطع'],
+  ['اتصال', 'اتصال', 'سليم'],
+  ['إتصال', 'اتصال', 'همزة الوصل'],
+  ['إستدعاء', 'استدعاء', 'همزة الوصل'],
+  ['إنتظار', 'انتظار', 'همزة الوصل'],
+  ['إستلامه', 'استلامه', 'همزة الوصل'],
+  ['إجتماع', 'اجتماع', 'همزة الوصل'],
+  ['الإجتماع', 'الاجتماع', 'همزة الوصل'],
+  ['إشتغال', 'اشتغال', 'همزة الوصل'],
+  ['إنتخاب', 'انتخاب', 'همزة الوصل'],
+  ['إمتحان', 'امتحان', 'همزة الوصل'],
+  ['إقتصاد', 'اقتصاد', 'همزة الوصل'],
+  ['الإقتصاد', 'الاقتصاد', 'همزة الوصل'],
+  ['إلتماس', 'التماس', 'همزة الوصل'],
+  ['إستبدال', 'استبدال', 'همزة الوصل'],
+  ['الإستبدال', 'الاستبدال', 'همزة الوصل'],
+  ['إختبار', 'اختبار', 'همزة الوصل'],
+  ['الإختبار', 'الاختبار', 'همزة الوصل'],
+  ['إصلاح', 'إصلاح', 'سليم'],
+  ['اصلاح', 'إصلاح', 'همزة القطع'],
+  ['الاصلاح', 'الإصلاح', 'همزة القطع'],
+  ['اصداره', 'إصداره', 'همزة القطع'],
+  ['إعدادها', 'إعدادها', 'سليم'],
+  ['اعدادها', 'إعدادها', 'همزة القطع'],
+  ['تقييمه', 'تقييمه', 'سليم'],
+  ['تقيم', 'تقييم', 'تصحيح إملائي'],
+  ['موضفا', 'موظفاً', 'إملاء صوتي وتنوين'],
+  ['تفضلو', 'تفضلوا', 'واو الجماعة'],
+  ['يرجو', 'يرجو', 'سليم'],
+  ['نرجو', 'نرجو', 'سليم'],
+  ['يرجوا', 'يرجو', 'تصحيح إملائي'],
+  ['نرجوا', 'نرجو', 'تصحيح إملائي'],
+  ['ادعوا', 'أدعو', 'تصحيح إملائي'],
+  ['ندعوا', 'ندعو', 'تصحيح إملائي'],
+  ['صياغه', 'صياغة', 'التاء المربوطة'],
+  ['الصياغه', 'الصياغة', 'التاء المربوطة'],
+  ['صياغة', 'صياغة', 'سليم'],
+  ['سياغة', 'صياغة', 'إملاء صوتي'],
+  ['سياغه', 'صياغة', 'إملاء صوتي وتاء مربوطة'],
+  ['اود', 'أود', 'همزة القطع'],
+  ['اطلب', 'أطلب', 'همزة القطع'],
+  ['ارغب', 'أرغب', 'همزة القطع'],
+  ['اعلمكم', 'أعلمكم', 'همزة القطع'],
+  ['اشكركم', 'أشكركم', 'همزة القطع'],
+  ['نضرا', 'نظراً', 'إملاء صوتي وتنوين'],
+  ['موقفكم', 'موقفكم', 'سليم'],
+  ['مسوليه', 'مسؤولية', 'إملاء الهمزة والتاء'],
+  ['مسولية', 'مسؤولية', 'إملاء الهمزة'],
+  ['مسؤلية', 'مسؤولية', 'إملاء الهمزة'],
+  ['المسوليه', 'المسؤولية', 'إملاء الهمزة والتاء'],
+  ['المسؤلية', 'المسؤولية', 'إملاء الهمزة'],
+  ['استثنائي', 'استثنائي', 'سليم'],
+  ['إستثنائي', 'استثنائي', 'همزة الوصل'],
+  ['الاستثنايي', 'الاستثنائي', 'إملاء الهمزة'],
+  ['المرئي', 'المرئي', 'سليم'],
+  ['ملاحضه', 'ملاحظة', 'إملاء صوتي وتاء مربوطة'],
+  ['قرطاسية', 'قرطاسية', 'سليم'],
+  ['القرطاسية', 'القرطاسية', 'سليم'],
+  ['اداره', 'إدارة', 'همزة وتاء مربوطة'],
+  ['الآتي', 'الآتي', 'سليم'],
+  ['الاتي', 'الآتي', 'الهمزة الممدودة'],
+  ['الأتي', 'الآتي', 'الهمزة الممدودة'],
+  ['الآتيه', 'الآتية', 'التاء المربوطة'],
+  ['الاتيه', 'الآتية', 'الهمزة الممدودة والتاء المربوطة'],
+  ['الآتي ذكرها', 'الآتي ذكرها', 'سليم'],
 ];
 
 const SINGLE_WORD_MAP = new Map<string, { target: string; rule: string }>();
@@ -1207,14 +1368,204 @@ function applyContextualGrammarRules(
     'إعراب جمع المذكر السالم',
   );
 
-  // 9. Duplicate consecutive preposition / particle cleanup
+  // 8b. Common Iraqi/admin command phrase corrections
   replaceWithLog(
-    new RegExp(`${WB_L}(في|من|إلى|على|عن|تم|تمت|التي|الذي|أن|قد)\\s+\\1${WB_R}`, 'g'),
-    '$1',
-    'حذف التكرار غير المقصود',
+    new RegExp(`${WB_L}(?:وإصدار|واصدار|لإصدار|لاصدار)\\s+امر\\s+(?:الاداري|الإداري|اداري|إداري)${WB_R}`, 'gu'),
+    (m) => {
+      const verb = m.startsWith('ل') ? 'لإصدار' : 'وإصدار';
+      const isDef = /ال[إا]داري$/.test(m);
+      return isDef ? `${verb} الأمر الإداري` : `${verb} أمر إداري`;
+    },
+    'همزة وضبط نحوي (الأمر الإداري)',
+  );
+  replaceWithLog(
+    new RegExp(`${WB_L}(?:أمر|امر)\\s+(?:الاداري|الإداري)${WB_R}`, 'gu'),
+    'الأمر الإداري',
+    'ضبط التعريف والمطابقة (الأمر الإداري)',
   );
 
+  // 9. Multi-level unintentional repetition cleanup (delegated to dedicated helper)
+  out = removeUnintentionalRepetitions(out, rulesLog);
+
   return out;
+}
+
+const INTENTIONAL_EMPHASIS_WORDS = new Set([
+  'جداً',
+  'جدا',
+  'كثيراً',
+  'كثيرا',
+  'تماماً',
+  'تماما',
+  'حقاً',
+  'حقا',
+  'فعلاً',
+  'فعلا',
+  'الله',
+  'أهلاً',
+  'اهلا',
+  'مهلاً',
+  'مهلا',
+  'شكراً',
+  'شكرا',
+]);
+
+function normalizeTokenForDupCheck(raw: string): string {
+  return raw
+    .replace(/^[\s"'«»()[\]{}،.؛؟!:]+|[\s"'«»()[\]{}،.؛؟!:]+$/g, '')
+    .replace(/[\u064B-\u0652\u0640]/g, '')
+    .replace(/[إأآا]/g, 'ا')
+    .replace(/ى/g, 'ي')
+    .replace(/ة/g, 'ه');
+}
+
+function isPureArabicWordToken(raw: string): boolean {
+  if (!raw || raw.includes(PUA_START) || raw.includes(PUA_END)) return false;
+  const core = raw.replace(/^[،.؛؟!:«»()]+|[،.؛؟!:«»()]+$/g, '');
+  return core.length >= 2 && /^[\u0621-\u064A\u064B-\u0652\u0671-\u06D3]+$/.test(core);
+}
+
+/**
+ * Removes unintentional duplicate sentences, 2-6 word phrases, and consecutive
+ * identical Arabic words while preserving intentional emphasis and NEVER touching
+ * masked protected entities (names, IDs, dates, book numbers, amounts).
+ */
+export function removeUnintentionalRepetitions(
+  input: string,
+  rulesLog?: Set<string>,
+): string {
+  let out = input;
+
+  // Layer 1: Consecutive duplicate full sentences (separated by . ! ؟ ؛ or newline)
+  const sentParts = out.split(/([.؛!؟\n]+)/);
+  if (sentParts.length >= 3) {
+    const kept: string[] = [];
+    let lastNormSent = '';
+    let removedSent = false;
+    for (let i = 0; i < sentParts.length; i += 2) {
+      const seg = sentParts[i] ?? '';
+      const delim = sentParts[i + 1] ?? '';
+      const trimmed = seg.trim();
+      if (!trimmed || trimmed.includes(PUA_START)) {
+        kept.push(seg, delim);
+        if (trimmed) lastNormSent = '';
+        continue;
+      }
+      const words = trimmed.split(/\s+/).filter(Boolean);
+      const normSent = normalizeTokenForDupCheck(trimmed).replace(/\s+/g, ' ');
+      if (words.length >= 3 && normSent.length >= 12 && normSent === lastNormSent) {
+        removedSent = true;
+        // Skip duplicate sentence and its trailing delimiter
+        continue;
+      }
+      kept.push(seg, delim);
+      lastNormSent = words.length >= 3 ? normSent : '';
+    }
+    if (removedSent) {
+      out = kept.join('').replace(/[ \t]{2,}/g, ' ').replace(/^\s+|\s+$/g, '');
+      rulesLog?.add('حذف الجمل المكررة غير المقصودة');
+    }
+  }
+
+  // Layer 2 & 3: Operate line-by-line so intentional list/line breaks stay intact
+  const lines = out.split('\n');
+  let removedPhrase = false;
+  let removedWord = false;
+
+  const cleanedLines = lines.map((line) => {
+    let tokens = line.split(/[ \t]+/).filter(Boolean);
+    if (tokens.length < 2) return line;
+
+    // Layer 2: Consecutive duplicate 2-6 word phrases (longest first, up to 3 passes)
+    for (let pass = 0; pass < 3; pass++) {
+      let changedInPass = false;
+      for (let len = 6; len >= 2; len--) {
+        if (tokens.length < len * 2) continue;
+        const nextTokens: string[] = [];
+        let i = 0;
+        while (i < tokens.length) {
+          if (i + len * 2 <= tokens.length) {
+            let match = true;
+            for (let k = 0; k < len; k++) {
+              const a = tokens[i + k];
+              const b = tokens[i + len + k];
+              if (!isPureArabicWordToken(a) || !isPureArabicWordToken(b)) {
+                match = false;
+                break;
+              }
+              const na = normalizeTokenForDupCheck(a);
+              const nb = normalizeTokenForDupCheck(b);
+              if (!na || na !== nb) {
+                match = false;
+                break;
+              }
+            }
+            if (match) {
+              // Preserve trailing punctuation from the second copy if the first lacked it
+              for (let k = 0; k < len; k++) {
+                let tok = tokens[i + k];
+                if (k === len - 1) {
+                  const puncMatch = tokens[i + len + k].match(/([،.؛؟!:]+)$/);
+                  if (puncMatch && !/[،.؛؟!:]+$/.test(tok)) {
+                    tok += puncMatch[1];
+                  }
+                }
+                nextTokens.push(tok);
+              }
+              i += len * 2;
+              removedPhrase = true;
+              changedInPass = true;
+              continue;
+            }
+          }
+          nextTokens.push(tokens[i]);
+          i++;
+        }
+        tokens = nextTokens;
+      }
+      if (!changedInPass) break;
+    }
+
+    // Layer 3: Consecutive duplicate single words (with emphasis & punctuation guard)
+    const finalTokens: string[] = [];
+    for (let i = 0; i < tokens.length; i++) {
+      const cur = tokens[i];
+      if (finalTokens.length > 0) {
+        const prev = finalTokens[finalTokens.length - 1];
+        const prevEndsSentence = /[.!؟؛:]$/.test(prev);
+        if (
+          !prevEndsSentence &&
+          isPureArabicWordToken(prev) &&
+          isPureArabicWordToken(cur)
+        ) {
+          const np = normalizeTokenForDupCheck(prev);
+          const nc = normalizeTokenForDupCheck(cur);
+          if (
+            np &&
+            np === nc &&
+            !INTENTIONAL_EMPHASIS_WORDS.has(np) &&
+            !INTENTIONAL_EMPHASIS_WORDS.has(cur.replace(/[،.؛؟!:]+$/g, ''))
+          ) {
+            // Preserve trailing punctuation if present on the duplicate word
+            const puncMatch = cur.match(/([،.؛؟!:]+)$/);
+            if (puncMatch && !/[،.؛؟!:]+$/.test(prev)) {
+              finalTokens[finalTokens.length - 1] = prev + puncMatch[1];
+            }
+            removedWord = true;
+            continue;
+          }
+        }
+      }
+      finalTokens.push(cur);
+    }
+
+    return finalTokens.join(' ');
+  });
+
+  if (removedPhrase) rulesLog?.add('حذف العبارات المكررة غير المقصودة');
+  if (removedWord) rulesLog?.add('حذف التكرار غير المقصود');
+
+  return cleanedLines.join('\n');
 }
 
 function applySingleWordLexicon(text: string, rulesLog: Set<string>): string {
@@ -1433,6 +1784,46 @@ function normalizeApprovedOfficialTitles(
   return updated.join('\n');
 }
 
+function classifyAppliedRuleToErrorType(ruleLabel: string): ProofreadErrorType {
+  if (/تكرار|المكرر/.test(ruleLabel)) return 'deduplication';
+  if (/صوتي|ض\/ظ/.test(ruleLabel)) return 'phonetic';
+  if (/ترقيم|مسافات/.test(ruleLabel)) return 'punctuation';
+  if (/هوامش|المتولي/.test(ruleLabel)) return 'titles';
+  if (/مبلغ|مالي|عملة|تفقيط/.test(ruleLabel)) return 'financial';
+  if (/نحو|إعراب|تذكير|تأنيث|عدد|معدود|مطابقة|مثنى|جمع/.test(ruleLabel)) return 'grammar';
+  if (/متعلمة/.test(ruleLabel)) return 'learned';
+  return 'spelling';
+}
+
+function applyLearnedReplacementsSafely(
+  text: string,
+  rules: ReadonlyArray<LearnedReplacementRule> | undefined,
+  rulesLog: Set<string>,
+  appliedLearnedRuleIds: string[],
+): string {
+  if (!rules || rules.length === 0) return text;
+  let out = text;
+  const sorted = [...rules]
+    .filter((r) => r.source && r.target && r.source.trim() !== r.target.trim())
+    .sort((a, b) => b.source.length - a.source.length);
+
+  for (const rule of sorted) {
+    const src = rule.source.trim();
+    const tgt = rule.target.trim();
+    if (src.length < 2 || src.includes(PUA_START) || src.includes(PUA_END)) continue;
+    // Never allow a learned replacement to match bare digits or dates
+    if (/^[\d٠-٩\s/.,-]+$/.test(src)) continue;
+    const rx = new RegExp(`${WB_L}${escapeRegExp(src)}${WB_R}`, 'gu');
+    const next = out.replace(rx, tgt);
+    if (next !== out) {
+      out = next;
+      rulesLog.add(rule.rationale ? `قاعدة متعلمة (${rule.rationale})` : 'قاعدة متعلمة معتمدة');
+      appliedLearnedRuleIds.push(rule.ruleId);
+    }
+  }
+  return out;
+}
+
 /**
  * Core unified proofreading entrypoint used across the entire app.
  * Synchronous, fast (< 2ms), non-destructive, and guaranteed safe against empty/corrupted output.
@@ -1448,6 +1839,8 @@ export function proofreadArabicOutput(
       changed: false,
       revertedForSafety: false,
       appliedRules: [],
+      errorTypes: [],
+      appliedLearnedRuleIds: [],
       protectedCount: 0,
       warnings: [],
     };
@@ -1458,6 +1851,7 @@ export function proofreadArabicOutput(
     ? options.protectedValues
     : [];
   const appliedRules = new Set<string>();
+  const appliedLearnedRuleIds: string[] = [];
 
   try {
     // Stage 0: Canonicalize approved official margin-owner titles (المتولي/المتزولي، الأمين العام، النائب)
@@ -1478,11 +1872,17 @@ export function proofreadArabicOutput(
     // Stage 1B: Protect verified currency expressions & standalone numbers before linguistic passes
     const fullyMasked = protectRemainingNumbersAndAmounts(financialResult.text, tokens);
 
-    // Stage 3: Proofread non-protected text (contextual grammar + lexicon + phonetics + light necessary diacritics)
-    let working = applyContextualGrammarRules(fullyMasked, appliedRules);
+    // Stage 3: Proofread non-protected text (learned rules + contextual grammar + lexicon + phonetics + dedup)
+    let working = applyLearnedReplacementsSafely(
+      fullyMasked,
+      options.learnedReplacements,
+      appliedRules,
+      appliedLearnedRuleIds,
+    );
+    working = applyContextualGrammarRules(working, appliedRules);
     working = applySingleWordLexicon(working, appliedRules);
 
-    // Re-run contextual pass once in case a lexicon fix unlocked a grammar/preposition pair
+    // Re-run contextual & deduplication pass once in case a lexicon fix unlocked a grammar pair or duplicate word
     working = applyContextualGrammarRules(working, appliedRules);
 
     // Stage 4: Punctuation & spacing polish
@@ -1507,20 +1907,26 @@ export function proofreadArabicOutput(
         changed: false,
         revertedForSafety: true,
         appliedRules: [],
+        errorTypes: [],
+        appliedLearnedRuleIds: [],
         protectedCount: tokens.length,
         warnings: financialResult.warnings,
       };
     }
 
-    // Never allow accidental truncation/deletion (> 35% drop in non-whitespace chars)
+    // Allow intentional deduplication to shrink text safely, while still blocking extreme accidental truncation
+    const hasDedup = Array.from(appliedRules).some((r) => /تكرار|المكرر/.test(r));
+    const minRatio = hasDedup ? 0.42 : 0.65;
     const rawCompactLen = raw.replace(/\s+/g, '').length;
     const candCompactLen = finalCandidate.replace(/\s+/g, '').length;
-    if (rawCompactLen > 12 && candCompactLen < rawCompactLen * 0.65) {
+    if (rawCompactLen > 12 && candCompactLen < rawCompactLen * minRatio) {
       return {
         text: raw,
         changed: false,
         revertedForSafety: true,
         appliedRules: [],
+        errorTypes: [],
+        appliedLearnedRuleIds: [],
         protectedCount: tokens.length,
         warnings: financialResult.warnings,
       };
@@ -1534,17 +1940,26 @@ export function proofreadArabicOutput(
           changed: false,
           revertedForSafety: true,
           appliedRules: [],
+          errorTypes: [],
+          appliedLearnedRuleIds: [],
           protectedCount: tokens.length,
           warnings: financialResult.warnings,
         };
       }
     }
 
+    const rulesArr = Array.from(appliedRules);
+    const errorTypes = Array.from(
+      new Set(rulesArr.map((r) => classifyAppliedRuleToErrorType(r))),
+    );
+
     return {
       text: finalCandidate,
       changed: finalCandidate !== raw,
       revertedForSafety: false,
-      appliedRules: Array.from(appliedRules),
+      appliedRules: rulesArr,
+      errorTypes,
+      appliedLearnedRuleIds,
       protectedCount: tokens.length,
       warnings: financialResult.warnings,
     };
@@ -1555,6 +1970,8 @@ export function proofreadArabicOutput(
       changed: false,
       revertedForSafety: true,
       appliedRules: [],
+      errorTypes: [],
+      appliedLearnedRuleIds: [],
       protectedCount: 0,
       warnings: [],
     };

@@ -1,3 +1,4 @@
+import { parseCanonicalStaffList } from './staffParser.ts';
 import type {
   ExampleItem,
   MemoryStore,
@@ -1302,32 +1303,7 @@ export function classifyIntent(
 // ---------------------------------------------------------------------------
 
 export function parseStaffDirectory(rawNames: string): StaffEntry[] {
-  const lines = rawNames.split(/\r?\n/);
-  const entries: StaffEntry[] = [];
-  lines.forEach((raw, idx) => {
-    const line = raw.trim();
-    if (!line || line.startsWith('#')) return;
-    const pipeParts = line.split('|').map((p) => p.trim());
-    const parts =
-      pipeParts.length >= 2
-        ? pipeParts
-        : line.split(/[,،]/).map((p) => p.trim());
-    const name = (parts[0] ?? line).trim();
-    const employeeId = (parts[1] ?? '').trim();
-    const status =
-      parts.slice(2).join(' | ').trim() || (employeeId ? 'مؤكد' : 'غير محدد');
-    const hasTruncatedToken = name.includes('اللـ') || name.includes('الـ...');
-    const needsReview = status !== 'مؤكد' || hasTruncatedToken || !employeeId;
-    entries.push({
-      lineIndex: idx,
-      name,
-      employeeId,
-      status,
-      needsReview,
-      raw: line,
-    });
-  });
-  return entries;
+  return parseCanonicalStaffList(rawNames);
 }
 
 const ROLE_TITLES = [

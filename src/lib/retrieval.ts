@@ -1,3 +1,4 @@
+import { parseCanonicalStaffList } from './staffParser.ts';
 import type {
   ExampleItem,
   MemoryStore,
@@ -380,10 +381,13 @@ export class RetrievalIndex {
   private readonly idf: Map<string, number>;
   private readonly vecs: Array<Map<string, number>>;
   private readonly postings: Map<string, Array<{ idx: number; w: number }>>;
+  private readonly extraItems: ExampleItem[];
+  private readonly extraVecs: Array<Map<string, number>>;
 
   constructor(
     items: ExampleItem[],
     precomputedBase?: CachedBaseIndex,
+    extraItems: ExampleItem[] = [],
   ) {
     this.items = items;
     if (precomputedBase && precomputedBase.docs.length === items.length) {
@@ -391,15 +395,21 @@ export class RetrievalIndex {
       this.idf = precomputedBase.idf;
       this.vecs = precomputedBase.docVecs;
       this.postings = precomputedBase.postings;
-      return;
+    } else {
+      const cached = precomputedBase ?? buildCachedBaseIndex(items, 0);
+      this.baseIndex = cached;
+      this.idf = cached.idf;
+      this.vecs = cached.docVecs;
+      this.postings = cached.postings;
+      this.items = cached.docs.map((d) => d.item);
     }
 
-    const cached = precomputedBase ?? buildCachedBaseIndex(items, 0);
-    this.baseIndex = cached;
-    this.idf = cached.idf;
-    this.vecs = cached.docVecs;
-    this.postings = cached.postings;
-    this.items = cached.docs.map((d) => d.item);
+    // Score lightweight user-correction overlays against the cached base IDF (O(extra))
+    this.extraItems = extraItems;
+    this.extraVecs = extraItems.map((item) => {
+      const counts = extractFeatureCounts(`${item.type} ${item.cat} ${item.req}`);
+      return vectorizeWithIdf(counts, this.idf);
+    });
   }
 
   search(req: string, k = 6): { qcat: string | null; picked: ScoredExample[] } {
@@ -418,25 +428,41 @@ export class RetrievalIndex {
       }
     }
 
-    const scored: Array<{ i: number; sim: number; catMatch: boolean; score: number }> = [];
+    const scored: Array<{ item: ExampleItem; sim: number; catMatch: boolean; score: number }> = [];
     for (let i = 0; i < N; i++) {
       const dot = dots[i];
       const item = this.items[i];
       const catMatch = Boolean(qcat && item.cat === qcat);
       const isNoise = this.baseIndex?.docs[i]?.isMetaNoise ? -0.5 : 0;
       const score = dot + (catMatch ? 0.15 : 0) + (item.boost ?? 0) + isNoise;
-      scored.push({ i, sim: dot, catMatch, score });
+      scored.push({ item, sim: dot, catMatch, score });
     }
+
+    // Score overlay corrections directly in microseconds without rebuilding base index
+    for (let i = 0; i < this.extraItems.length; i++) {
+      const ev = this.extraVecs[i];
+      let dot = 0;
+      for (const [g, x] of q) {
+        const w = ev.get(g);
+        if (w) dot += x * w;
+      }
+      const item = this.extraItems[i];
+      const catMatch = Boolean(qcat && item.cat === qcat);
+      const score = dot + (catMatch ? 0.15 : 0) + (item.boost ?? 0);
+      scored.push({ item, sim: dot, catMatch, score });
+    }
+
     scored.sort((a, b) => b.score - a.score);
 
     const picked: ScoredExample[] = [];
     const typeCount = new Map<string, number>();
-    for (const s of scored) {
+    for (let idx = 0; idx < scored.length; idx++) {
+      const s = scored[idx];
       if (picked.length >= 2 && s.sim < 0.08 && !s.catMatch) continue;
-      const t = this.items[s.i].type;
+      const t = s.item.type;
       if ((typeCount.get(t) ?? 0) >= 3) continue;
       typeCount.set(t, (typeCount.get(t) ?? 0) + 1);
-      picked.push({ ...s, item: this.items[s.i] });
+      picked.push({ i: idx, sim: s.sim, catMatch: s.catMatch, score: s.score, item: s.item });
       if (picked.length === k) break;
     }
     return { qcat, picked };
@@ -445,13 +471,7 @@ export class RetrievalIndex {
 
 export function buildIndex(baseExamples: ExampleItem[], mem: MemoryStore): RetrievalIndex {
   const baseCache = getCachedBaseIndex(baseExamples, 40);
-  if (!mem.corrections || mem.corrections.length === 0) {
-    return new RetrievalIndex(
-      baseCache.docs.map((d) => d.item),
-      baseCache,
-    );
-  }
-  const extra: ExampleItem[] = mem.corrections.map((c) => ({
+  const extra: ExampleItem[] = (mem.corrections || []).map((c) => ({
     id: c.id,
     cat: c.cat,
     type: c.type,
@@ -460,7 +480,11 @@ export function buildIndex(baseExamples: ExampleItem[], mem: MemoryStore): Retri
     boost: 0.25,
     source: 'تصحيح',
   }));
-  return new RetrievalIndex([...extra, ...baseCache.docs.map((d) => d.item)]);
+  return new RetrievalIndex(
+    baseCache.docs.map((d) => d.item),
+    baseCache,
+    extra,
+  );
 }
 
 export function pickEffCat(qcat: string | null, picked: ScoredExample[]): string | null {
@@ -628,31 +652,7 @@ export function namesBlock(rawNames: string): string {
 }
 
 export function parseStaffList(rawNames: string): StaffEntry[] {
-  const lines = rawNames.split(/\r?\n/);
-  const entries: StaffEntry[] = [];
-  lines.forEach((raw, idx) => {
-    const line = raw.trim();
-    if (!line || line.startsWith('#')) return;
-    const pipeParts = line.split('|').map((p) => p.trim());
-    const parts =
-      pipeParts.length >= 2
-        ? pipeParts
-        : line.split(/[,،]/).map((p) => p.trim());
-    const name = parts[0] ?? line;
-    const employeeId = parts[1] ?? '';
-    const status = parts.slice(2).join(' | ') || (employeeId ? 'مؤكد' : 'غير محدد');
-    const hasTruncatedToken = name.includes('اللـ') || name.includes('الـ...');
-    const needsReview = status !== 'مؤكد' || hasTruncatedToken || !employeeId;
-    entries.push({
-      lineIndex: idx,
-      name,
-      employeeId,
-      status,
-      needsReview,
-      raw: line,
-    });
-  });
-  return entries;
+  return parseCanonicalStaffList(rawNames);
 }
 
 export const RULES = `

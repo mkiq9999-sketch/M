@@ -6,6 +6,7 @@ import {
   canReadResource,
   canShareResource,
   canUpdateResource,
+  hasPermission,
 } from '../permissions.ts';
 import {
   createVehicleId,
@@ -22,7 +23,13 @@ export function createVehiclesRouter(): Router {
     const authUser = getAuthUser(req)!;
     if (rejectOwnerTampering(req, res, authUser)) return;
     const visible = loadVehicles().filter((v) => canReadResource(authUser, v, 'vehicles'));
-    res.json({ vehicles: visible });
+    const canManage = hasPermission(authUser, 'vehicles:manage');
+    res.json({
+      vehicles: visible,
+      canCreate: canManage || hasPermission(authUser, 'vehicles:create'),
+      canUpdate: canManage || hasPermission(authUser, 'vehicles:update'),
+      canDelete: canManage || hasPermission(authUser, 'vehicles:delete'),
+    });
   });
 
   router.post('/', requireAuth, requirePermission('vehicles:create'), (req, res) => {
@@ -49,17 +56,18 @@ export function createVehiclesRouter(): Router {
       }
 
       const vehicles = loadVehicles();
-      if (
-        vehicles.some(
-          (v) =>
-            v.ownerId === authUser.userId &&
-            normalizeVehiclePlate(v.plateNumber) === normPlate,
-        )
-      ) {
-        res.status(409).json({ error: 'رقم العجلة مسجل مسبقاً في سجلك.' });
+      const duplicate = vehicles.find(
+        (v) => normalizeVehiclePlate(v.plateNumber) === normPlate,
+      );
+      if (duplicate) {
+        res.status(409).json({
+          error: `رقم العجلة (${plateNumber}) مسجل مسبقاً في السجل الرسمي (${duplicate.vehicleType}). لا يُسمح بتكرار أرقام العجلات.`,
+        });
         return;
       }
 
+      const isDeptManager =
+        authUser.role === 'owner' || hasPermission(authUser, 'vehicles:manage');
       const now = new Date().toISOString();
       const created: VehicleRecord = {
         id: createVehicleId(),
@@ -70,8 +78,8 @@ export function createVehiclesRouter(): Router {
         updatedAt: now,
         createdBy: authUser.userId,
         ownerId: authUser.userId,
-        visibility: 'private',
-        sharedWith: [],
+        visibility: isDeptManager ? 'shared' : 'private',
+        sharedWith: isDeptManager ? ['*'] : [],
       };
 
       saveVehicles([created, ...vehicles]);
@@ -124,15 +132,13 @@ export function createVehiclesRouter(): Router {
         return;
       }
 
-      if (
-        vehicles.some(
-          (v) =>
-            v.id !== id &&
-            v.ownerId === existing.ownerId &&
-            normalizeVehiclePlate(v.plateNumber) === normPlate,
-        )
-      ) {
-        res.status(409).json({ error: 'رقم العجلة مسجل مسبقاً لعجلة أخرى.' });
+      const duplicate = vehicles.find(
+        (v) => v.id !== id && normalizeVehiclePlate(v.plateNumber) === normPlate,
+      );
+      if (duplicate) {
+        res.status(409).json({
+          error: `رقم العجلة (${plateNumber}) مسجل مسبقاً لعجلة أخرى (${duplicate.vehicleType}). لا يُسمح بتكرار أرقام العجلات.`,
+        });
         return;
       }
 

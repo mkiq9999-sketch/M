@@ -6,18 +6,24 @@ import {
 } from '../../src/lib/assistantEngine.ts';
 import {
   GENERATION_MODEL_CHAIN,
-  REQUEST_TIMEOUTS,
   getGeminiApiKey,
+  getPerModelTimeoutMs,
   resolveThinkingLevel,
   type ThinkingLevelOption,
 } from '../config.ts';
+
+let cachedClient: GoogleGenAI | null = null;
+let cachedApiKey: string | null = null;
 
 export function getGenAIClient(): GoogleGenAI {
   const apiKey = getGeminiApiKey();
   if (!apiKey) {
     throw new Error('MISSING_API_KEY');
   }
-  return new GoogleGenAI({
+  if (cachedClient && cachedApiKey === apiKey) {
+    return cachedClient;
+  }
+  cachedClient = new GoogleGenAI({
     apiKey,
     httpOptions: {
       headers: {
@@ -25,6 +31,8 @@ export function getGenAIClient(): GoogleGenAI {
       },
     },
   });
+  cachedApiKey = apiKey;
+  return cachedClient;
 }
 
 function createTimeoutError(label: string, ms: number): Error {
@@ -76,7 +84,8 @@ export async function generateWithFallbackChain(
 ): Promise<{ text: string; modelUsed: string }> {
   let lastError: unknown = null;
 
-  for (const model of GENERATION_MODEL_CHAIN) {
+  for (let attemptIndex = 0; attemptIndex < GENERATION_MODEL_CHAIN.length; attemptIndex++) {
+    const model = GENERATION_MODEL_CHAIN[attemptIndex];
     if (opts.isAborted() || opts.parentSignal?.aborted) {
       throw new Error('CLIENT_ABORTED');
     }
@@ -86,8 +95,9 @@ export async function generateWithFallbackChain(
       throw createTimeoutError(`DEADLINE_EXCEEDED:${opts.requestId}`, remainingMs);
     }
 
-    const perAttemptMs = Math.min(REQUEST_TIMEOUTS.perModelMs, remainingMs);
-    const level = resolveThinkingLevel(model, desiredThinking);
+    const level = resolveThinkingLevel(model, desiredThinking, attemptIndex);
+    const modelTimeoutMs = getPerModelTimeoutMs(model, level);
+    const perAttemptMs = Math.min(modelTimeoutMs, remainingMs);
     const t0 = Date.now();
     const controller = new AbortController();
     let timedOut = false;

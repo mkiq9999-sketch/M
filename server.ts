@@ -22,6 +22,7 @@ import {
 import { createAuthRouter } from './server/routes/auth.ts';
 import { createGenerateRouter } from './server/routes/generate.ts';
 import { createKnowledgeRouter } from './server/routes/knowledge.ts';
+import { createLearningRouter } from './server/routes/learning.ts';
 import { createLettersRouter } from './server/routes/letters.ts';
 import { createTemplatesRouter } from './server/routes/templates.ts';
 import { createUserDataRouter } from './server/routes/userData.ts';
@@ -76,6 +77,7 @@ export function createApp(opts?: { ownerEnvConfiguredAtStartup?: boolean }) {
   app.use('/api/vehicles', createVehiclesRouter());
   app.use('/api/generate', createGenerateRouter());
   app.use('/api/knowledge', createKnowledgeRouter());
+  app.use('/api/learning', createLearningRouter());
   app.use('/api', createUserDataRouter());
 
   return app;

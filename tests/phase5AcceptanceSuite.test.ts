@@ -23,9 +23,11 @@ import {
   parseNaturalDispatchText,
 } from '../src/lib/dispatchBuilder.ts';
 import {
+  AFFILIATION_TYPE_OPTIONS,
   buildLeaveCopyPayload,
   buildOfficialLeaveLetterReport,
   LEAVE_TABLE_HEADERS,
+  normalizeAffiliationType,
 } from '../src/lib/leaveBuilder.ts';
 import {
   buildNoFamilyAllowanceEndorsement,
@@ -221,13 +223,17 @@ describe('Phase 5 — Comprehensive Realistic Acceptance Suite (16 Sections, 18 
     const payload = buildLeaveCopyPayload(leaveReport.text, {
       employeeId: '547',
       jobTitle: 'إداري',
-      affiliationType: 'ملاك',
+      affiliationType: 'ملاك دائم',
       regularBalance: '24',
       unpaidBalance: 'لا يوجد',
       sickBalance: '10',
     });
     assert.equal(LEAVE_TABLE_HEADERS.length, 6);
+    assert.equal(AFFILIATION_TYPE_OPTIONS[0], 'ملاك دائم');
+    assert.equal(AFFILIATION_TYPE_OPTIONS.includes('ملاك'), false);
+    assert.equal(normalizeAffiliationType('ملاك'), 'ملاك دائم');
     assert.equal(payload.plainText.includes('547'), true);
+    assert.equal(payload.plainText.includes('ملاك دائم'), true);
     assert.equal(payload.html.includes('<table'), true);
   });
 

@@ -45,7 +45,7 @@ export function loadVehicles(): VehicleRecord[] {
       .prepare(`SELECT data_json FROM vehicles ORDER BY sort_order ASC`)
       .all() as unknown as Array<{ data_json: string }>;
 
-    if (rows.length === 0 && !seededMeta) {
+    if (rows.length === 0 && !seededMeta && DEFAULT_VEHICLES.length > 0) {
       const seeded = DEFAULT_VEHICLES.map((v) => ({
         ...v,
         sharedWith: [...(v.sharedWith ?? [])],

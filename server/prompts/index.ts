@@ -222,12 +222,27 @@ export function buildGenerationUserPrompt(params: {
   history: HistoryMessage[];
   threadAnalysis: ConversationThreadAnalysis;
   userRequest: string;
+  learnedStylePromptBlock?: string;
 }): string {
+  const fixStageDirective =
+    params.internalTask === 'fix'
+      ? [
+          'بروتوكول التدقيق متعدد المراحل (إلزامي):',
+          '1) افهم السياق والمقصود بدقة (بما في ذلك الإملاء الصوتي أو اللهجة العراقية الإدارية).',
+          '2) احذف أي كلمات أو عبارات أو جمل مكررة غير مقصودة (مثل «يرجى يرجى» أو تكرار عبارة كاملة)، وأبقِ على التكرار المقصود للمعنى فقط.',
+          '3) صحّح جميع الأخطاء الإملائية والنحوية والهمزات والتاء المربوطة والترقيم والمسافات، ولا تُعد النص كما هو إذا وُجد فيه خطأ واضح.',
+          '4) حافظ على الصياغة السليمة كما هي دون إعادة كتابة غير ضرورية، واحمِ جميع الأسماء والأرقام والتواريخ والمبالغ وأرقام الكتب بنسبة 100%.',
+          '5) قارن الناتج بالأصل قبل إرساله للتأكد من عدم فقدان أي معلومة أو إضافة معلومة غير موجودة.',
+        ].join('\n')
+      : '';
+
   return [
+    fixStageDirective,
     params.internalTask === 'fix' || params.isGeneral ? '' : params.dateReport.promptBlock,
     params.staffReport.promptBlock,
     params.vehiclePromptBlock,
     params.positionPromptBlock,
+    params.learnedStylePromptBlock || '',
     params.retrieval.memoryPromptBlock,
     params.retrieval.examplesPromptBlock,
     params.intent === 'followup' && params.previousLetter

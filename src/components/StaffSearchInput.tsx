@@ -1,15 +1,19 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent } from 'react';
-import { AlertTriangle, CheckCircle2, Search, UserCheck, X } from 'lucide-react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  ChevronDown,
+  Search,
+  UserCheck,
+  X,
+} from 'lucide-react';
 import type { StaffEntry, StaffSelectionValue } from '../types';
-import { normAr } from '../lib/retrieval';
 import { resolveStaffSelection } from '../lib/templateEngine';
-
-interface IndexedStaffItem {
-  entry: StaffEntry;
-  normName: string;
-  normId: string;
-}
+import {
+  getStaffDedupeKey,
+  searchStaffEntries,
+} from '../lib/unifiedSearch';
 
 interface StaffSearchInputProps {
   staffEntries: StaffEntry[];
@@ -24,14 +28,10 @@ interface StaffSearchInputProps {
   placeholder?: string;
   inputId?: string;
   ariaLabel?: string;
-  /** Compact single-line horizontal selected card matching empty search row height */
+  /** Compact horizontal selected strip without hiding manual input/search */
   compactSelectedCard?: boolean;
   /** Hide the inner clear-selection button (used when outer row provides delete) */
   hideClearSelectionButton?: boolean;
-}
-
-function normalizeDigits(str: string): string {
-  return str.replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)));
 }
 
 export function StaffSearchInput({
@@ -46,29 +46,6 @@ export function StaffSearchInput({
   compactSelectedCard = false,
   hideClearSelectionButton = false,
 }: StaffSearchInputProps) {
-  const [query, setQuery] = useState('');
-  const [open, setOpen] = useState(false);
-  const [activeIndex, setActiveIndex] = useState(0);
-  const containerRef = useRef<HTMLDivElement | null>(null);
-  const inputRef = useRef<HTMLInputElement | null>(null);
-
-  // Deduplicate and pre-index staff entries once for instant search without UI lag
-  const indexedStaff = useMemo<IndexedStaffItem[]>(() => {
-    const seen = new Set<string>();
-    const list: IndexedStaffItem[] = [];
-    for (const entry of staffEntries) {
-      const cleanName = entry.name.trim();
-      if (!cleanName) continue;
-      const normName = normAr(cleanName);
-      const normId = normalizeDigits(entry.employeeId.trim());
-      const dedupeKey = `${normName}::${normId}`;
-      if (seen.has(dedupeKey)) continue;
-      seen.add(dedupeKey);
-      list.push({ entry, normName, normId });
-    }
-    return list;
-  }, [staffEntries]);
-
   // Resolve confirmed DB record(s) from current field value
   const selectedSingle = useMemo<StaffEntry | null>(() => {
     if (mode !== 'single' || !value || Array.isArray(value)) return null;
@@ -85,7 +62,7 @@ export function StaffSearchInput({
         staffEntries,
       );
       if (!matched) continue;
-      const key = `${normAr(matched.name)}::${matched.employeeId}`;
+      const key = getStaffDedupeKey(matched);
       if (seen.has(key)) continue;
       seen.add(key);
       out.push(matched);
@@ -94,80 +71,81 @@ export function StaffSearchInput({
   }, [mode, value, staffEntries]);
 
   const selectedMultiKeySet = useMemo(
-    () =>
-      new Set(
-        selectedMultiple.map((e) => `${normAr(e.name)}::${e.employeeId}`),
-      ),
+    () => new Set(selectedMultiple.map((e) => getStaffDedupeKey(e))),
     [selectedMultiple],
   );
 
-  // Close suggestions dropdown on outside click
+  const [query, setQuery] = useState(() =>
+    mode === 'single' && selectedSingle ? selectedSingle.name : '',
+  );
+  const [open, setOpen] = useState(false);
+  const [browseAllMode, setBrowseAllMode] = useState(false);
+  const [activeIndex, setActiveIndex] = useState(0);
+
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const suppressFocusReopenRef = useRef(false);
+  const prevValueRef = useRef(value);
+
+  // Sync input text whenever parent changes or clears selected value externally
   useEffect(() => {
-    function handleDocMouseDown(e: MouseEvent) {
+    if (prevValueRef.current !== value) {
+      prevValueRef.current = value;
+      if (mode === 'single') {
+        if (selectedSingle) {
+          setQuery(selectedSingle.name);
+        } else if (!value) {
+          setQuery('');
+        }
+      }
+    }
+  }, [mode, value, selectedSingle]);
+
+  // Close suggestions dropdown on outside click or touch tap
+  useEffect(() => {
+    function handleOutsidePointer(e: PointerEvent) {
       if (
         containerRef.current &&
         !containerRef.current.contains(e.target as Node)
       ) {
         setOpen(false);
+        setBrowseAllMode(false);
       }
     }
-    document.addEventListener('mousedown', handleDocMouseDown);
-    return () => document.removeEventListener('mousedown', handleDocMouseDown);
+    document.addEventListener('pointerdown', handleOutsidePointer);
+    return () => document.removeEventListener('pointerdown', handleOutsidePointer);
   }, []);
 
-  // Instant search results when user types (never shows unrequested giant dump)
+  // Scrollable ranked search results via canonical search engine (supports empty browse & typed filtering)
   const searchResults = useMemo<StaffEntry[]>(() => {
-    const rawQ = query.trim();
-    if (!rawQ) return [];
-    const normQ = normAr(normalizeDigits(rawQ));
-    const tokens = normQ.split(' ').filter(Boolean);
-    if (tokens.length === 0) return [];
-
-    const scored: Array<{ entry: StaffEntry; score: number }> = [];
-
-    for (const item of indexedStaff) {
-      const { entry, normName, normId } = item;
-
-      if (mode === 'multiple') {
-        const key = `${normName}::${entry.employeeId}`;
-        if (selectedMultiKeySet.has(key)) continue;
-      }
-
-      let score = 0;
-      if (normId && normId === normQ) {
-        score = 100;
-      } else if (normId && normId.startsWith(normQ)) {
-        score = 85;
-      } else if (normId && normId.includes(normQ)) {
-        score = 70;
-      } else if (normName === normQ) {
-        score = 95;
-      } else if (normName.startsWith(normQ)) {
-        score = 80;
-      } else if (normName.includes(normQ)) {
-        score = 65;
-      } else if (
-        tokens.length > 1 &&
-        tokens.every((t) => normName.includes(t) || normId.includes(t))
-      ) {
-        score = 50;
-      }
-
-      if (score > 0) {
-        scored.push({ entry, score });
-      }
+    const rawQ = browseAllMode ? '' : query.trim();
+    if (!rawQ) {
+      return searchStaffEntries(staffEntries, '', {
+        limit: 150,
+        excludeKeys: mode === 'multiple' ? selectedMultiKeySet : undefined,
+        includeAllWhenEmpty: true,
+      });
     }
-
-    scored.sort(
-      (a, b) =>
-        b.score - a.score || a.entry.name.localeCompare(b.entry.name, 'ar'),
-    );
-    return scored.slice(0, 25).map((s) => s.entry);
-  }, [query, indexedStaff, mode, selectedMultiKeySet]);
+    return searchStaffEntries(staffEntries, rawQ, {
+      limit: 60,
+      excludeKeys: mode === 'multiple' ? selectedMultiKeySet : undefined,
+      includeAllWhenEmpty: true,
+    });
+  }, [query, browseAllMode, staffEntries, mode, selectedMultiKeySet]);
 
   useEffect(() => {
     setActiveIndex(0);
-  }, [searchResults.length, query]);
+  }, [searchResults.length, query, browseAllMode]);
+
+  // Keep keyboard-highlighted option scrolled into view
+  useEffect(() => {
+    if (!open || searchResults.length === 0) return;
+    const node = optionRefs.current[activeIndex];
+    if (node && typeof node.scrollIntoView === 'function') {
+      node.scrollIntoView({ block: 'nearest' });
+    }
+  }, [activeIndex, open, searchResults.length]);
 
   function handleSelectEntry(entry: StaffEntry) {
     const selection: StaffSelectionValue = {
@@ -178,8 +156,10 @@ export function StaffSearchInput({
 
     if (mode === 'single') {
       onChangeSingle?.(selection);
-      setQuery('');
+      setQuery(entry.name);
       setOpen(false);
+      setBrowseAllMode(false);
+      setActiveIndex(0);
     } else {
       const next = [
         ...selectedMultiple.map((e) => ({
@@ -190,23 +170,31 @@ export function StaffSearchInput({
         selection,
       ];
       onChangeMultiple?.(next);
+      suppressFocusReopenRef.current = true;
       setQuery('');
       setOpen(false);
-      window.requestAnimationFrame(() => inputRef.current?.focus());
+      setBrowseAllMode(false);
+      setActiveIndex(0);
+      window.requestAnimationFrame(() => {
+        inputRef.current?.focus();
+        suppressFocusReopenRef.current = false;
+      });
     }
   }
 
   function handleClearSingle() {
     onChangeSingle?.('');
     setQuery('');
-    setOpen(false);
+    setBrowseAllMode(false);
+    setOpen(true);
+    setActiveIndex(0);
     window.requestAnimationFrame(() => inputRef.current?.focus());
   }
 
   function handleRemoveMultiple(target: StaffEntry) {
-    const targetKey = `${normAr(target.name)}::${target.employeeId}`;
+    const targetKey = getStaffDedupeKey(target);
     const next = selectedMultiple
-      .filter((e) => `${normAr(e.name)}::${e.employeeId}` !== targetKey)
+      .filter((e) => getStaffDedupeKey(e) !== targetKey)
       .map((e) => ({
         lineIndex: e.lineIndex,
         name: e.name,
@@ -219,6 +207,13 @@ export function StaffSearchInput({
     if (!open || searchResults.length === 0) {
       if (e.key === 'Escape') {
         setOpen(false);
+        setBrowseAllMode(false);
+      } else if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        if (selectedSingle && query.trim() === selectedSingle.name) {
+          setBrowseAllMode(true);
+        }
+        setOpen(true);
       }
       return;
     }
@@ -236,26 +231,200 @@ export function StaffSearchInput({
     } else if (e.key === 'Escape') {
       e.preventDefault();
       setOpen(false);
+      setBrowseAllMode(false);
     }
   }
 
-  const showDropdown = open && query.trim().length > 0;
+  const listboxId = inputId ? `${inputId}-listbox` : undefined;
 
   return (
-    <div ref={containerRef} className="relative space-y-2.5">
-      {/* Selected Confirmed Single Staff Card */}
-      {mode === 'single' && selectedSingle ? (
+    <div ref={containerRef} className="relative space-y-2">
+      {/* Always-available Editable Search + Dropdown Trigger */}
+      <div className="relative">
+        <Search className="pointer-events-none absolute top-1/2 right-3.5 h-4.5 w-4.5 -translate-y-1/2 text-ink-muted" />
+        <input
+          ref={inputRef}
+          id={inputId}
+          type="text"
+          role="combobox"
+          autoComplete="off"
+          autoCorrect="off"
+          autoCapitalize="off"
+          spellCheck={false}
+          aria-label={ariaLabel || 'البحث عن منتسب بالاسم أو الرقم الوظيفي'}
+          aria-expanded={open}
+          aria-controls={listboxId}
+          aria-autocomplete="list"
+          value={query}
+          onFocus={() => {
+            if (suppressFocusReopenRef.current) return;
+            if (selectedSingle && query.trim() === selectedSingle.name) {
+              setBrowseAllMode(true);
+            } else {
+              setBrowseAllMode(false);
+            }
+            setOpen(true);
+          }}
+          onChange={(e) => {
+            const nextText = e.target.value;
+            setQuery(nextText);
+            setBrowseAllMode(false);
+            setOpen(true);
+            if (mode === 'single' && selectedSingle && nextText !== selectedSingle.name) {
+              onChangeSingle?.('');
+            }
+          }}
+          onKeyDown={handleKeyDown}
+          placeholder={
+            placeholder || 'اكتب اسم المنتسب أو جزءاً منه أو الرقم الوظيفي، أو اختر من القائمة...'
+          }
+          className="h-11 w-full rounded-xl border border-line bg-surface pr-10 pl-16 text-[15px] text-ink placeholder:text-ink-muted/70 focus:border-accent focus:outline-none"
+        />
+
+        <div className="absolute top-1/2 left-1.5 flex -translate-y-1/2 items-center gap-0.5">
+          {query.length > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                setQuery('');
+                setBrowseAllMode(false);
+                setOpen(true);
+                setActiveIndex(0);
+                if (mode === 'single' && selectedSingle) {
+                  onChangeSingle?.('');
+                }
+                inputRef.current?.focus();
+              }}
+              aria-label="مسح النص"
+              className="icon-btn-tactile flex h-8 w-8 items-center justify-center rounded-lg"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          )}
+
+          <button
+            type="button"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => {
+              if (open) {
+                setOpen(false);
+                setBrowseAllMode(false);
+              } else {
+                setBrowseAllMode(
+                  Boolean(selectedSingle && query.trim() === selectedSingle.name) ||
+                    query.trim().length === 0,
+                );
+                setOpen(true);
+                inputRef.current?.focus();
+              }
+            }}
+            aria-label="فتح قائمة المنتسبين"
+            className="icon-btn-tactile flex h-8 w-8 items-center justify-center rounded-lg"
+          >
+            <ChevronDown
+              className={`h-4 w-4 transition-transform duration-150 ${
+                open ? 'rotate-180 text-accent' : ''
+              }`}
+            />
+          </button>
+        </div>
+
+        {/* Scrollable Dropdown List (Desktop + Mobile Touch Friendly) */}
+        {open && (
+          <div
+            id={listboxId}
+            role="listbox"
+            aria-label="قائمة المنتسبين الرسمية"
+            className="absolute right-0 left-0 z-40 mt-1.5 max-h-72 overflow-y-auto overscroll-contain rounded-xl border border-line bg-surface p-1.5 shadow-2xl"
+          >
+            {staffEntries.length === 0 ? (
+              <div className="px-4 py-3 text-center text-[14px] font-bold text-ink-muted">
+                الدليل الرسمي فارغ حالياً
+              </div>
+            ) : searchResults.length === 0 ? (
+              <div className="space-y-1 px-4 py-3 text-center">
+                <div className="text-[14px] font-bold text-ink-muted">
+                  لا توجد نتائج مطابقة لعبارة «{query.trim()}»
+                </div>
+                <div className="text-[12.5px] text-ink-muted/85">
+                  يمكنك الاستمرار بالكتابة اليدوية أو تعديل عبارة البحث للاختيار من الدليل.
+                </div>
+              </div>
+            ) : (
+              <>
+                <div className="sticky top-0 z-10 mb-1 flex items-center justify-between rounded-lg border border-line/70 bg-surface/95 px-3 py-1.5 text-[12px] font-semibold text-ink-muted backdrop-blur-xs">
+                  <span>
+                    {browseAllMode || !query.trim()
+                      ? `قائمة الدليل الرسمي (${staffEntries.length})`
+                      : `نتائج البحث (${searchResults.length})`}
+                  </span>
+                  <span>الاسم الرباعي · الرقم الوظيفي</span>
+                </div>
+
+                {searchResults.map((entry, idx) => {
+                  const isHighlighted = idx === activeIndex;
+                  const isSelected =
+                    selectedSingle &&
+                    getStaffDedupeKey(selectedSingle) === getStaffDedupeKey(entry);
+                  return (
+                    <button
+                      key={`${entry.lineIndex}_${entry.employeeId}_${entry.name}`}
+                      ref={(el) => {
+                        optionRefs.current[idx] = el;
+                      }}
+                      type="button"
+                      role="option"
+                      aria-selected={Boolean(isSelected || isHighlighted)}
+                      onMouseEnter={() => setActiveIndex(idx)}
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                      }}
+                      onClick={() => handleSelectEntry(entry)}
+                      className={`flex w-full flex-wrap items-start justify-between gap-x-3 gap-y-1.5 rounded-lg px-3.5 py-2.5 text-right transition-colors sm:flex-nowrap sm:items-center ${
+                        isSelected
+                          ? 'border border-accent/40 bg-accent-soft text-rock'
+                          : isHighlighted
+                            ? 'bg-accent-soft/75 text-rock'
+                            : 'text-ink hover:bg-accent-soft/50'
+                      }`}
+                    >
+                      <span className="min-w-0 flex-1 whitespace-normal break-words text-[15px] font-bold leading-snug">
+                        {entry.name}
+                      </span>
+
+                      <div className="flex shrink-0 items-center gap-2">
+                        {entry.needsReview && (
+                          <span className="rounded bg-warn-surface px-1.5 py-0.5 text-[11.5px] font-bold text-warn-ink">
+                            مراجعة
+                          </span>
+                        )}
+                        <span className="rounded-md border border-line bg-surface px-2.5 py-0.5 font-mono text-[13px] font-bold text-accent tabular-nums">
+                          {entry.employeeId ? `الرقم: ${entry.employeeId}` : 'بدون رقم'}
+                        </span>
+                      </div>
+                    </button>
+                  );
+                })}
+              </>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Confirmed Selected Single Staff Official Summary (full 4-part name + ID) */}
+      {mode === 'single' && selectedSingle && (
         compactSelectedCard ? (
           <div
             data-testid="selected-staff-card"
             dir="rtl"
-            className="flex h-11 min-w-0 items-center justify-between gap-3 rounded-xl border border-accent bg-accent-soft px-3.5"
+            className="flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-xl border border-accent/60 bg-accent-soft/80 px-3 py-1.5"
           >
-            <div className="flex min-w-0 flex-1 items-center gap-3">
-              <span className="truncate text-[15px] font-bold text-rock">
+            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1">
+              <CheckCircle2 className="h-4 w-4 shrink-0 text-accent" />
+              <span className="whitespace-normal break-words text-[14px] font-bold leading-snug text-rock">
                 {selectedSingle.name}
               </span>
-              <span className="shrink-0 rounded-md border border-accent/40 bg-surface px-2 py-0.5 font-mono text-[12.5px] font-bold text-accent">
+              <span className="shrink-0 rounded-md border border-accent/40 bg-surface px-2 py-0.5 font-mono text-[12px] font-bold text-accent tabular-nums">
                 الرقم الوظيفي: {selectedSingle.employeeId || 'غير محدد'}
               </span>
               {selectedSingle.needsReview && (
@@ -271,40 +440,40 @@ export function StaffSearchInput({
                 type="button"
                 onClick={handleClearSingle}
                 aria-label="مسح اختيار المنتسب"
-                className="btn-secondary flex h-8 shrink-0 items-center gap-1 px-2.5 text-[12.5px] font-bold"
+                className="btn-secondary flex h-7 shrink-0 items-center gap-1 px-2 text-[12px] font-bold"
               >
                 <X className="h-3.5 w-3.5" />
-                <span>مسح الاختيار</span>
+                <span>تغيير</span>
               </button>
             )}
           </div>
         ) : (
           <div
             data-testid="selected-staff-card"
-            className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-accent bg-accent-soft px-4 py-3"
+            className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-accent/70 bg-accent-soft/85 px-4 py-2.5"
           >
-            <div className="flex min-w-0 items-center gap-2.5">
-              <span className="icon-badge flex h-9 w-9 shrink-0 items-center justify-center rounded-lg">
-                <UserCheck className="h-5 w-5" />
+            <div className="flex min-w-0 flex-1 items-start gap-2.5 sm:items-center">
+              <span className="icon-badge flex h-8 w-8 shrink-0 items-center justify-center rounded-lg">
+                <UserCheck className="h-4.5 w-4.5" />
               </span>
-              <div className="min-w-0">
+              <div className="min-w-0 flex-1">
                 <div className="flex flex-wrap items-center gap-2">
-                  <span className="text-[15.5px] font-bold text-rock">
+                  <span className="whitespace-normal break-words text-[15px] font-bold leading-snug text-rock">
                     {selectedSingle.name}
                   </span>
-                  <span className="rounded-md border border-accent/40 bg-surface px-2 py-0.5 font-mono text-[13px] font-bold text-accent">
+                  <span className="shrink-0 rounded-md border border-accent/40 bg-surface px-2 py-0.5 font-mono text-[12.5px] font-bold text-accent tabular-nums">
                     الرقم الوظيفي: {selectedSingle.employeeId || 'غير محدد'}
                   </span>
                   {selectedSingle.needsReview && (
-                    <span className="inline-flex items-center gap-1 rounded-md border border-warn-line bg-warn-surface px-2 py-0.5 text-[12px] font-bold text-warn-ink">
+                    <span className="inline-flex shrink-0 items-center gap-1 rounded-md border border-warn-line bg-warn-surface px-2 py-0.5 text-[12px] font-bold text-warn-ink">
                       <AlertTriangle className="h-3.5 w-3.5" />
                       مراجعة الرقم المكرر
                     </span>
                   )}
                 </div>
-                <div className="mt-0.5 flex items-center gap-1 text-[12.5px] font-semibold text-accent">
-                  <CheckCircle2 className="h-3.5 w-3.5" />
-                  <span>سجل موثق من قاعدة البيانات</span>
+                <div className="mt-0.5 flex items-center gap-1 text-[12px] font-semibold text-accent">
+                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                  <span>معتمد من الدليل الرسمي للمنتسبين</span>
                 </div>
               </div>
             </div>
@@ -314,116 +483,14 @@ export function StaffSearchInput({
                 type="button"
                 onClick={handleClearSingle}
                 aria-label="مسح اختيار المنتسب"
-                className="btn-secondary flex h-9 shrink-0 items-center gap-1.5 px-3 text-[13.5px] font-bold"
+                className="btn-secondary flex h-8.5 shrink-0 items-center gap-1.5 px-3 text-[13px] font-bold"
               >
-                <X className="h-4 w-4" />
+                <X className="h-3.5 w-3.5" />
                 <span>مسح الاختيار</span>
               </button>
             )}
           </div>
         )
-      ) : (
-        <div className="relative">
-          <Search className="pointer-events-none absolute top-1/2 right-3.5 h-5 w-5 -translate-y-1/2 text-ink-muted" />
-          <input
-            ref={inputRef}
-            id={inputId}
-            type="text"
-            role="combobox"
-            autoComplete="off"
-            autoCorrect="off"
-            autoCapitalize="off"
-            spellCheck={false}
-            aria-label={ariaLabel || 'البحث عن منتسب بالاسم أو الرقم الوظيفي'}
-            aria-expanded={showDropdown}
-            aria-autocomplete="list"
-            value={query}
-            onFocus={() => {
-              if (query.trim().length > 0) setOpen(true);
-            }}
-            onChange={(e) => {
-              setQuery(e.target.value);
-              setOpen(true);
-            }}
-            onKeyDown={handleKeyDown}
-            placeholder={
-              placeholder || 'اكتب اسم المنتسب أو جزءاً منه أو الرقم الوظيفي...'
-            }
-            className="h-11 w-full rounded-xl border border-line bg-surface pr-10 pl-10 text-[15px] text-ink placeholder:text-ink-muted/70 focus:border-accent focus:outline-none"
-          />
-
-          {query.length > 0 && (
-            <button
-              type="button"
-              onClick={() => {
-                setQuery('');
-                setOpen(false);
-                inputRef.current?.focus();
-              }}
-              aria-label="مسح نص البحث"
-              className="icon-btn-tactile absolute top-1/2 left-2 flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-lg"
-            >
-              <X className="h-4 w-4" />
-            </button>
-          )}
-
-          {/* Instant Autocomplete Suggestions Directly Below Input */}
-          {showDropdown && (
-            <div
-              role="listbox"
-              aria-label="اقتراحات المنتسبين"
-              className="absolute right-0 left-0 z-30 mt-1.5 max-h-64 overflow-y-auto rounded-xl border border-line bg-surface p-1.5 shadow-xl"
-            >
-              {searchResults.length === 0 ? (
-                <div className="px-4 py-3 text-center text-[14.5px] font-bold text-ink-muted">
-                  لا توجد نتائج مطابقة
-                </div>
-              ) : (
-                searchResults.map((entry, idx) => {
-                  const isHighlighted = idx === activeIndex;
-                  return (
-                    <button
-                      key={`${entry.lineIndex}_${entry.employeeId}_${entry.name}`}
-                      type="button"
-                      role="option"
-                      aria-selected={isHighlighted}
-                      onMouseDown={(e) => {
-                        e.preventDefault();
-                        handleSelectEntry(entry);
-                      }}
-                      className={`flex w-full items-center justify-between gap-3 rounded-lg px-3.5 py-2.5 text-right transition-colors ${
-                        isHighlighted
-                          ? 'bg-accent-soft text-rock'
-                          : 'text-ink hover:bg-accent-soft/60'
-                      }`}
-                    >
-                      <span className="min-w-0 truncate text-[15px] font-bold">
-                        {entry.name}
-                      </span>
-
-                      <div className="flex shrink-0 items-center gap-2">
-                        {entry.needsReview && (
-                          <span className="rounded bg-warn-surface px-1.5 py-0.5 text-[11.5px] font-bold text-warn-ink">
-                            مراجعة
-                          </span>
-                        )}
-                        <span className="rounded-md border border-line bg-surface px-2.5 py-0.5 font-mono text-[13px] font-bold text-accent">
-                          {entry.employeeId ? `الرقم: ${entry.employeeId}` : 'بدون رقم'}
-                        </span>
-                      </div>
-                    </button>
-                  );
-                })
-              )}
-            </div>
-          )}
-
-          {mode === 'single' && !selectedSingle && query.trim().length > 0 && searchResults.length > 0 && (
-            <p className="mt-1 text-[12.5px] font-medium text-ink-muted">
-              اضغط على اسم المنتسب من القائمة لاعتماده في الكتاب.
-            </p>
-          )}
-        </div>
       )}
 
       {/* Selected Multiple Staff Chips */}
@@ -432,18 +499,18 @@ export function StaffSearchInput({
           <div className="flex flex-wrap gap-2">
             {selectedMultiple.map((entry) => (
               <span
-                key={`${entry.lineIndex}_${entry.employeeId}`}
-                className="inline-flex items-center gap-2 rounded-xl border border-accent bg-accent-soft px-3 py-1.5 text-[14px] font-bold text-rock"
+                key={`${entry.lineIndex}_${entry.employeeId}_${entry.name}`}
+                className="inline-flex max-w-full flex-wrap items-center gap-2 rounded-xl border border-accent bg-accent-soft px-3 py-1.5 text-[14px] font-bold leading-snug text-rock"
               >
-                <span>{entry.name}</span>
-                <span className="font-mono text-[12.5px] text-accent">
+                <span className="whitespace-normal break-words">{entry.name}</span>
+                <span className="shrink-0 font-mono text-[12.5px] text-accent tabular-nums">
                   ({entry.employeeId || 'بدون رقم'})
                 </span>
                 <button
                   type="button"
                   aria-label={`إزالة ${entry.name}`}
                   onClick={() => handleRemoveMultiple(entry)}
-                  className="rounded p-0.5 hover:bg-surface"
+                  className="shrink-0 rounded p-0.5 hover:bg-surface"
                 >
                   <X className="h-3.5 w-3.5" />
                 </button>

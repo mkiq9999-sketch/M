@@ -15,6 +15,11 @@ import {
   proofreadGeneratedLetter,
 } from './arabicProofreader.ts';
 import { runCentralVerificationGate } from './verificationGate.ts';
+import {
+  findExactVehicleByPlate,
+  normalizeVehiclePlate,
+  searchVehicleRecords,
+} from './unifiedSearch.ts';
 
 export interface GovernorateOption {
   label: string;
@@ -58,27 +63,14 @@ export function searchDispatchDestinations(query: string): GovernorateOption[] {
 }
 
 export function normalizePlateToken(raw: string): string {
-  return String(raw || '')
-    .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
-    .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
-    .replace(/[\u064B-\u0652\u0640]/g, '')
-    .replace(/[إأآا]/g, 'ا')
-    .replace(/ى/g, 'ي')
-    .replace(/ة/g, 'ه')
-    .replace(/[\s\-_/\\]+/g, '')
-    .trim()
-    .toUpperCase();
+  return normalizeVehiclePlate(raw);
 }
 
 export function findRegisteredVehicleByPlate(
   plateInput: string,
   vehicles: VehicleRecord[],
 ): VehicleRecord | null {
-  const target = normalizePlateToken(plateInput);
-  if (!target) return null;
-  return (
-    vehicles.find((v) => normalizePlateToken(v.plateNumber) === target) ?? null
-  );
+  return findExactVehicleByPlate(plateInput, vehicles);
 }
 
 export function searchRegisteredVehiclesByPlate(
@@ -86,21 +78,10 @@ export function searchRegisteredVehiclesByPlate(
   vehicles: VehicleRecord[],
   limit = 50,
 ): VehicleRecord[] {
-  const raw = String(plateInput || '').trim();
-  const targetPlate = normalizePlateToken(raw);
-  const targetText = normAr(raw);
-  if (!targetPlate && !targetText) {
-    return vehicles.slice(0, limit);
-  }
-  return vehicles
-    .filter((v) => {
-      const plateHit =
-        Boolean(targetPlate) && normalizePlateToken(v.plateNumber).includes(targetPlate);
-      const typeHit =
-        Boolean(targetText) && normAr(v.vehicleType).includes(targetText);
-      return plateHit || typeHit;
-    })
-    .slice(0, limit);
+  return searchVehicleRecords(vehicles, plateInput, {
+    limit,
+    includeAllWhenEmpty: true,
+  });
 }
 
 export function parsePositiveDurationDays(raw: string): {

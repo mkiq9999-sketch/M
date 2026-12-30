@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { parseStaffList } from './lib/retrieval';
+import { analyzeStaffDirectory } from './lib/staffParser';
+import type { StaffConfirmResult } from './components/StaffDirectoryView';
 import type { BaghdadNow } from './lib/baghdadTime';
 import {
   createPendingSuggestion,
@@ -28,6 +30,7 @@ import {
   DEFAULT_THEME_CONFIG,
   loadCustomTheme,
   resetCustomThemeStorage,
+  sanitizeThemeConfig,
   saveCustomTheme,
 } from './lib/theme';
 import { loadProcessingMode, saveProcessingMode } from './lib/manualPrompt';
@@ -43,12 +46,15 @@ import {
   type GeneratedLetterRecord,
   type HistoryMessage,
   type HistoryRecord,
+  type StaffAuditEntry,
+  type StaffEntry,
   type MemoryStore,
   type ProcessingMode,
   type QuickActionId,
   type RuleRecord,
   type TemplateFieldValue,
   type VehicleRecord,
+  type WorkspaceTask,
 } from './types';
 import { Sidebar } from './components/Sidebar';
 import { Header } from './components/Header';
@@ -60,6 +66,7 @@ import { UsageLogView } from './components/UsageLogView';
 import { TemplatesView } from './components/TemplatesView';
 import { KnowledgeView } from './components/KnowledgeView';
 import { SettingsView } from './components/SettingsView';
+import { ThemeCustomizerView, type ThemeSyncStatus } from './components/ThemeCustomizerView';
 import { LockScreen } from './components/LockScreen';
 import { OfflineBanner } from './components/OfflineBanner';
 import { LeavesView } from './components/LeavesView';
@@ -75,12 +82,14 @@ const FALLBACK_AUTH_LIMITS = {
 
 export default function App() {
   const [activeView, setActiveView] = useState<ActiveView>('compose');
+  const [workspaceTask, setWorkspaceTask] = useState<WorkspaceTask>('assistant');
   const [sidebarOpen, setSidebarOpen] = useState(false);
 
-  // Full customizable theme persisted under new key (sadeed_custom_theme_v2)
+  // Full customizable theme persisted per user in localStorage + SQLite
   const [themeConfig, setThemeConfig] = useState<CustomThemeConfig>(() =>
     loadCustomTheme(),
   );
+  const [themeSyncStatus, setThemeSyncStatus] = useState<ThemeSyncStatus>('local');
   const [processingMode, setProcessingMode] = useState<ProcessingMode>(() =>
     loadProcessingMode(),
   );
@@ -128,19 +137,36 @@ export default function App() {
 
   // Central Section Vehicles Registry state («عجلات القسم»)
   const [vehicles, setVehicles] = useState<VehicleRecord[]>([]);
+  const [vehicleCapabilities, setVehicleCapabilities] = useState<{
+    canCreate: boolean;
+    canUpdate: boolean;
+    canDelete: boolean;
+  }>({ canCreate: false, canUpdate: false, canDelete: false });
   const [staffSectionTarget, setStaffSectionTarget] = useState<'staff' | 'vehicles'>('staff');
   const [staffSectionNonce, setStaffSectionNonce] = useState(0);
   const [referenceStaffRawNames, setReferenceStaffRawNames] = useState('');
+  const [staffUpdatedAt, setStaffUpdatedAt] = useState('');
+  const [staffUpdatedByName, setStaffUpdatedByName] = useState('');
+  const [staffAuditLog, setStaffAuditLog] = useState<StaffAuditEntry[]>([]);
+  const [staffCapabilities, setStaffCapabilities] = useState<{
+    canCreate: boolean;
+    canUpdate: boolean;
+    canDelete: boolean;
+  }>({ canCreate: false, canUpdate: false, canDelete: false });
   const referenceStaffRef = useRef('');
   const staffSyncTimerRef = useRef<number | null>(null);
+  const themeSyncTimerRef = useRef<number | null>(null);
   const memorySyncChainRef = useRef<Promise<void>>(Promise.resolve());
 
-  // Abort any in-flight request or pending staff sync timer when the app unmounts
+  // Abort any in-flight request or pending sync timers when the app unmounts
   useEffect(() => {
     return () => {
       activeAbortRef.current?.abort();
       if (staffSyncTimerRef.current !== null) {
         window.clearTimeout(staffSyncTimerRef.current);
+      }
+      if (themeSyncTimerRef.current !== null) {
+        window.clearTimeout(themeSyncTimerRef.current);
       }
     };
   }, []);
@@ -148,15 +174,17 @@ export default function App() {
   // Apply custom theme CSS variables whenever themeConfig changes
   useEffect(() => {
     applyCustomThemeToDocument(themeConfig);
-    saveCustomTheme(themeConfig);
-  }, [themeConfig]);
+    saveCustomTheme(themeConfig, userKey);
+  }, [themeConfig, userKey]);
 
-  // Reload per-user memory & history whenever active user changes
+  // Reload per-user memory, history & theme whenever active user changes
   useEffect(() => {
     const loaded = loadMemory(userKey);
     setMemory(loaded.memory);
     setMemoryPersistent(loaded.persistent);
     setHistoryRecords(loadHistory(userKey));
+    setThemeConfig(loadCustomTheme(userKey));
+    setThemeSyncStatus('local');
     setStorageNotice('');
   }, [userKey]);
 
@@ -233,13 +261,14 @@ export default function App() {
     setLoadingBookTemplates(true);
     try {
       const headers = authHeaders(false);
-      const [tplRes, letRes, vehRes, staffRes, memRes, histRes] = await Promise.all([
+      const [tplRes, letRes, vehRes, staffRes, memRes, histRes, prefRes] = await Promise.all([
         fetch('/api/book-templates', { cache: 'no-store', headers }),
         fetch('/api/generated-letters', { cache: 'no-store', headers }),
         fetch('/api/vehicles', { cache: 'no-store', headers }),
         fetch('/api/staff', { cache: 'no-store', headers }),
         fetch('/api/memory', { cache: 'no-store', headers }),
         fetch('/api/history', { cache: 'no-store', headers }),
+        fetch('/api/preferences', { cache: 'no-store', headers }),
       ]);
       if (
         tplRes.status === 401 ||
@@ -266,8 +295,18 @@ export default function App() {
         if (Array.isArray(data.letters)) setGeneratedLetters(data.letters);
       }
       if (vehRes.ok) {
-        const data = (await vehRes.json()) as { vehicles?: VehicleRecord[] };
+        const data = (await vehRes.json()) as {
+          vehicles?: VehicleRecord[];
+          canCreate?: boolean;
+          canUpdate?: boolean;
+          canDelete?: boolean;
+        };
         if (Array.isArray(data.vehicles)) setVehicles(data.vehicles);
+        setVehicleCapabilities({
+          canCreate: Boolean(data.canCreate),
+          canUpdate: Boolean(data.canUpdate),
+          canDelete: Boolean(data.canDelete),
+        });
       }
 
       // Snapshot localStorage BEFORE any merge/sync with SQLite
@@ -288,11 +327,32 @@ export default function App() {
         const data = (await staffRes.json()) as {
           rawNames?: string;
           referenceRawNames?: string;
+          referenceUpdatedAt?: string;
+          referenceUpdatedByName?: string;
+          auditLog?: StaffAuditEntry[];
+          canCreateReference?: boolean;
+          canUpdateReference?: boolean;
+          canDeleteReference?: boolean;
+          canEditReference?: boolean;
         };
         if (typeof data.referenceRawNames === 'string') {
           referenceStaffRef.current = data.referenceRawNames;
           setReferenceStaffRawNames(data.referenceRawNames);
         }
+        if (typeof data.referenceUpdatedAt === 'string') {
+          setStaffUpdatedAt(data.referenceUpdatedAt);
+        }
+        if (typeof data.referenceUpdatedByName === 'string') {
+          setStaffUpdatedByName(data.referenceUpdatedByName);
+        }
+        if (Array.isArray(data.auditLog)) {
+          setStaffAuditLog(data.auditLog);
+        }
+        setStaffCapabilities({
+          canCreate: Boolean(data.canCreateReference ?? data.canEditReference),
+          canUpdate: Boolean(data.canUpdateReference ?? data.canEditReference),
+          canDelete: Boolean(data.canDeleteReference ?? data.canEditReference),
+        });
         if (typeof data.rawNames === 'string') {
           setRawNames(data.rawNames);
           saveCustomNames(data.rawNames);
@@ -357,6 +417,16 @@ export default function App() {
         }
         setHistoryRecords(authoritativeHist);
         saveHistory(activeUserId, authoritativeHist);
+      }
+
+      if (prefRes.ok) {
+        const prefData = (await prefRes.json()) as { themeConfig?: unknown };
+        if (prefData.themeConfig) {
+          const clean = sanitizeThemeConfig(prefData.themeConfig);
+          setThemeConfig(clean);
+          saveCustomTheme(clean, activeUserId);
+          setThemeSyncStatus('saved');
+        }
       }
     } catch {
       // Keep UI responsive offline
@@ -440,13 +510,80 @@ export default function App() {
     return ok;
   }
 
+  function persistThemeToServer(next: CustomThemeConfig) {
+    if (!authStatus?.authenticated || !sessionToken) {
+      setThemeSyncStatus('local');
+      return;
+    }
+    setThemeSyncStatus('saving');
+    if (themeSyncTimerRef.current !== null) {
+      window.clearTimeout(themeSyncTimerRef.current);
+    }
+    themeSyncTimerRef.current = window.setTimeout(async () => {
+      themeSyncTimerRef.current = null;
+      try {
+        const res = await fetch('/api/preferences', {
+          method: 'PUT',
+          headers: authHeaders(true),
+          body: JSON.stringify({ themeConfig: next }),
+        });
+        setThemeSyncStatus(res.ok ? 'saved' : 'error');
+      } catch {
+        setThemeSyncStatus('error');
+      }
+    }, 450);
+  }
+
+  async function handleSaveThemeNow(next: CustomThemeConfig) {
+    const clean = sanitizeThemeConfig(next);
+    setThemeConfig(clean);
+    saveCustomTheme(clean, userKey);
+    if (themeSyncTimerRef.current !== null) {
+      window.clearTimeout(themeSyncTimerRef.current);
+      themeSyncTimerRef.current = null;
+    }
+    if (!authStatus?.authenticated || !sessionToken) {
+      setThemeSyncStatus('local');
+      return;
+    }
+    setThemeSyncStatus('saving');
+    try {
+      const res = await fetch('/api/preferences', {
+        method: 'PUT',
+        headers: authHeaders(true),
+        body: JSON.stringify({ themeConfig: clean }),
+      });
+      setThemeSyncStatus(res.ok ? 'saved' : 'error');
+    } catch {
+      setThemeSyncStatus('error');
+    }
+  }
+
+  function handleChangeTheme(next: CustomThemeConfig) {
+    const clean = sanitizeThemeConfig(next);
+    setThemeConfig(clean);
+    persistThemeToServer(clean);
+  }
+
   function handleToggleDarkMode() {
-    setThemeConfig((prev) => ({ ...prev, isDark: !prev.isDark }));
+    const next: CustomThemeConfig = {
+      ...themeConfig,
+      isDark: !themeConfig.isDark,
+      bgColor: '',
+      textColor: '',
+      fieldBgColor: '',
+      fieldBorderColor: '',
+      presetId: undefined,
+    };
+    setThemeConfig(next);
+    persistThemeToServer(next);
   }
 
   function handleResetThemeDefaults() {
-    resetCustomThemeStorage();
-    setThemeConfig({ ...DEFAULT_THEME_CONFIG });
+    resetCustomThemeStorage(userKey);
+    const next = { ...DEFAULT_THEME_CONFIG };
+    setThemeConfig(next);
+    persistThemeToServer(next);
   }
 
   function handleChangeProcessingMode(mode: ProcessingMode) {
@@ -498,6 +635,244 @@ export default function App() {
     }, 650);
   }
 
+  async function handleConfirmAndAdoptStaff(
+    normalizedRaw: string,
+  ): Promise<StaffConfirmResult> {
+    if (staffSyncTimerRef.current !== null) {
+      window.clearTimeout(staffSyncTimerRef.current);
+      staffSyncTimerRef.current = null;
+    }
+
+    const stats = analyzeStaffDirectory(normalizedRaw);
+    setRawNames(normalizedRaw);
+    saveCustomNames(normalizedRaw);
+
+    if (!authStatus?.authenticated || !sessionToken) {
+      return {
+        ok: true,
+        confirmedCount: stats.confirmedCount,
+        flaggedCount: stats.reviewCount,
+        message: `تم توحيد واعتماد (${stats.confirmedCount}) منتسباً محلياً عبر جميع الأقسام. سجّل الدخول كمالك لمزامنتها في SQLite لجميع المستخدمين.${
+          stats.reviewCount > 0 ? ` بقيت (${stats.reviewCount}) سجلات للمراجعة.` : ''
+        }`,
+      };
+    }
+
+    try {
+      const isOwner = authStatus?.user?.role === 'owner';
+      if (isOwner) {
+        const cleanRefText = normalizedRaw
+          .split(/\n# إضافات خاصة بالمستخدم\n/)[0]
+          .trim();
+        if (!cleanRefText) {
+          return { ok: false, error: 'لا توجد بيانات منتسبين صالحة للاعتماد.' };
+        }
+        const res = await fetch('/api/staff/reference', {
+          method: 'PUT',
+          headers: authHeaders(true),
+          body: JSON.stringify({ rawNames: cleanRefText }),
+        });
+        if (res.status === 401) {
+          setSessionToken(null);
+          await refreshAuthStatus(null);
+          return { ok: false, error: 'انتهت جلسة الدخول؛ يرجى تسجيل الدخول مجدداً للاعتماد.' };
+        }
+        if (!res.ok) {
+          const errData = (await res.json().catch(() => ({}))) as { error?: string };
+          return { ok: false, error: errData.error || 'تعذّر حفظ الدليل المرجعي في قاعدة البيانات.' };
+        }
+        const data = (await res.json()) as {
+          rawNames?: string;
+          referenceRawNames?: string;
+          updatedAt?: string;
+          updatedByName?: string;
+          auditLog?: StaffAuditEntry[];
+        };
+        if (typeof data.referenceRawNames === 'string') {
+          referenceStaffRef.current = data.referenceRawNames;
+          setReferenceStaffRawNames(data.referenceRawNames);
+        }
+        if (typeof data.updatedAt === 'string') setStaffUpdatedAt(data.updatedAt);
+        if (typeof data.updatedByName === 'string') setStaffUpdatedByName(data.updatedByName);
+        if (Array.isArray(data.auditLog)) setStaffAuditLog(data.auditLog);
+        if (typeof data.rawNames === 'string' && data.rawNames.trim()) {
+          setRawNames(data.rawNames);
+          saveCustomNames(data.rawNames);
+        }
+      } else {
+        const refText = referenceStaffRef.current || referenceStaffRawNames;
+        const privateDelta = extractPrivateStaffDelta(normalizedRaw, refText);
+        const res = await fetch('/api/staff/private', {
+          method: 'PUT',
+          headers: authHeaders(true),
+          body: JSON.stringify({ rawNames: privateDelta }),
+        });
+        if (res.status === 401) {
+          setSessionToken(null);
+          await refreshAuthStatus(null);
+          return { ok: false, error: 'انتهت جلسة الدخول؛ يرجى تسجيل الدخول مجدداً.' };
+        }
+        if (!res.ok) {
+          const errData = (await res.json().catch(() => ({}))) as { error?: string };
+          return { ok: false, error: errData.error || 'تعذّر حفظ الإضافات الخاصة في قاعدة البيانات.' };
+        }
+        const data = (await res.json()) as { rawNames?: string };
+        if (typeof data.rawNames === 'string' && data.rawNames.trim()) {
+          setRawNames(data.rawNames);
+          saveCustomNames(data.rawNames);
+        }
+      }
+
+      return {
+        ok: true,
+        confirmedCount: stats.confirmedCount,
+        flaggedCount: stats.reviewCount,
+      };
+    } catch {
+      return {
+        ok: false,
+        error: 'تعذّر الاتصال بالخادم؛ حُفظت التغييرات مؤقتاً على المتصفح فقط.',
+      };
+    }
+  }
+
+  function applyStaffMutationResponse(data: {
+    rawNames?: string;
+    referenceRawNames?: string;
+    updatedAt?: string;
+    updatedByName?: string;
+    auditLog?: StaffAuditEntry[];
+  }) {
+    if (typeof data.referenceRawNames === 'string') {
+      referenceStaffRef.current = data.referenceRawNames;
+      setReferenceStaffRawNames(data.referenceRawNames);
+    }
+    if (typeof data.updatedAt === 'string') setStaffUpdatedAt(data.updatedAt);
+    if (typeof data.updatedByName === 'string') setStaffUpdatedByName(data.updatedByName);
+    if (Array.isArray(data.auditLog)) setStaffAuditLog(data.auditLog);
+    if (typeof data.rawNames === 'string') {
+      setRawNames(data.rawNames);
+      saveCustomNames(data.rawNames);
+    }
+  }
+
+  async function handleAddStaffMember(payload: {
+    name: string;
+    employeeId: string;
+  }): Promise<{ ok: boolean; error?: string; member?: StaffEntry }> {
+    if (!authStatus?.authenticated || !sessionToken) {
+      return { ok: false, error: 'يجب تسجيل الدخول لحفظ التعديلات في قاعدة بيانات SQLite.' };
+    }
+    try {
+      const res = await fetch('/api/staff/reference/members', {
+        method: 'POST',
+        headers: authHeaders(true),
+        body: JSON.stringify(payload),
+      });
+      if (res.status === 401) {
+        setSessionToken(null);
+        await refreshAuthStatus(null);
+        return { ok: false, error: 'انتهت جلسة الدخول؛ يرجى تسجيل الدخول مجدداً.' };
+      }
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+        member?: StaffEntry;
+        rawNames?: string;
+        referenceRawNames?: string;
+        updatedAt?: string;
+        updatedByName?: string;
+        auditLog?: StaffAuditEntry[];
+      };
+      if (!res.ok) {
+        return { ok: false, error: data.error || 'تعذّرت إضافة المنتسب إلى الدليل المعتمد.' };
+      }
+      applyStaffMutationResponse(data);
+      return { ok: true, member: data.member };
+    } catch {
+      return { ok: false, error: 'تعذّر الاتصال بالخادم لإضافة المنتسب.' };
+    }
+  }
+
+  async function handleUpdateStaffMember(payload: {
+    originalLineIndex: number;
+    originalName: string;
+    originalEmployeeId: string;
+    name: string;
+    employeeId: string;
+  }): Promise<{ ok: boolean; error?: string; member?: StaffEntry }> {
+    if (!authStatus?.authenticated || !sessionToken) {
+      return { ok: false, error: 'يجب تسجيل الدخول لحفظ التعديلات في قاعدة بيانات SQLite.' };
+    }
+    try {
+      const res = await fetch('/api/staff/reference/members', {
+        method: 'PUT',
+        headers: authHeaders(true),
+        body: JSON.stringify(payload),
+      });
+      if (res.status === 401) {
+        setSessionToken(null);
+        await refreshAuthStatus(null);
+        return { ok: false, error: 'انتهت جلسة الدخول؛ يرجى تسجيل الدخول مجدداً.' };
+      }
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+        member?: StaffEntry;
+        rawNames?: string;
+        referenceRawNames?: string;
+        updatedAt?: string;
+        updatedByName?: string;
+        auditLog?: StaffAuditEntry[];
+      };
+      if (!res.ok) {
+        return { ok: false, error: data.error || 'تعذّر حفظ تعديل المنتسب في الدليل المعتمد.' };
+      }
+      applyStaffMutationResponse(data);
+      return { ok: true, member: data.member };
+    } catch {
+      return { ok: false, error: 'تعذّر الاتصال بالخادم لتعديل المنتسب.' };
+    }
+  }
+
+  async function handleDeleteStaffMember(payload: {
+    lineIndex: number;
+    name: string;
+    employeeId: string;
+  }): Promise<{ ok: boolean; error?: string }> {
+    if (!authStatus?.authenticated || !sessionToken) {
+      return { ok: false, error: 'يجب تسجيل الدخول لحذف السجل من قاعدة بيانات SQLite.' };
+    }
+    try {
+      const res = await fetch('/api/staff/reference/members', {
+        method: 'DELETE',
+        headers: authHeaders(true),
+        body: JSON.stringify(payload),
+      });
+      if (res.status === 401) {
+        setSessionToken(null);
+        await refreshAuthStatus(null);
+        return { ok: false, error: 'انتهت جلسة الدخول؛ يرجى تسجيل الدخول مجدداً.' };
+      }
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+        rawNames?: string;
+        referenceRawNames?: string;
+        updatedAt?: string;
+        updatedByName?: string;
+        auditLog?: StaffAuditEntry[];
+      };
+      if (!res.ok) {
+        return { ok: false, error: data.error || 'تعذّر حذف السجل من الدليل المعتمد.' };
+      }
+      applyStaffMutationResponse(data);
+      return { ok: true };
+    } catch {
+      return { ok: false, error: 'تعذّر الاتصال بالخادم لحذف المنتسب.' };
+    }
+  }
+
   async function handleResetDefaultNames() {
     if (staffSyncTimerRef.current !== null) {
       window.clearTimeout(staffSyncTimerRef.current);
@@ -517,11 +892,19 @@ export default function App() {
       const data = (await res.json()) as {
         rawNames?: string;
         referenceRawNames?: string;
+        referenceUpdatedAt?: string;
+        referenceUpdatedByName?: string;
+        auditLog?: StaffAuditEntry[];
       };
       if (typeof data.referenceRawNames === 'string') {
         referenceStaffRef.current = data.referenceRawNames;
         setReferenceStaffRawNames(data.referenceRawNames);
       }
+      if (typeof data.referenceUpdatedAt === 'string') setStaffUpdatedAt(data.referenceUpdatedAt);
+      if (typeof data.referenceUpdatedByName === 'string') {
+        setStaffUpdatedByName(data.referenceUpdatedByName);
+      }
+      if (Array.isArray(data.auditLog)) setStaffAuditLog(data.auditLog);
       if (typeof data.rawNames === 'string' && data.rawNames.trim()) {
         setRawNames(data.rawNames);
         saveCustomNames(data.rawNames);
@@ -775,17 +1158,25 @@ export default function App() {
     }
   }
 
-  async function handleDeleteVehicle(id: string): Promise<boolean> {
+  async function handleDeleteVehicle(
+    id: string,
+  ): Promise<{ ok: boolean; error?: string }> {
     try {
       const res = await fetch(`/api/vehicles/${encodeURIComponent(id)}`, {
         method: 'DELETE',
         headers: authHeaders(false),
       });
-      if (!res.ok) return false;
+      if (!res.ok) {
+        const data = (await res.json().catch(() => ({}))) as { error?: string };
+        return {
+          ok: false,
+          error: data.error || 'تعذّر حذف العجلة من السجل.',
+        };
+      }
       setVehicles((prev) => prev.filter((v) => v.id !== id));
-      return true;
+      return { ok: true };
     } catch {
-      return false;
+      return { ok: false, error: 'تعذّر الاتصال بالخادم.' };
     }
   }
 
@@ -1368,7 +1759,12 @@ export default function App() {
       {/* Collapsible 3D Tactile Sidebar */}
       <Sidebar
         activeView={activeView}
+        activeWorkspaceTask={workspaceTask}
         onSelectView={setActiveView}
+        onSelectWorkspaceTask={(task) => {
+          setWorkspaceTask(task);
+          setActiveView('compose');
+        }}
         isOpen={sidebarOpen}
         onClose={() => setSidebarOpen(false)}
         memoryCount={memory.corrections.length + activeRulesCount + pendingCount}
@@ -1378,6 +1774,8 @@ export default function App() {
         clockOffsetMs={clockOffsetMs}
         currentUsername={authStatus?.user?.username ?? null}
         onLogout={authStatus?.authenticated ? handleLogout : undefined}
+        showSidebarClock={themeConfig.showSidebarClock}
+        showNavCounts={themeConfig.showNavCounts}
       />
 
       {/* Main App Canvas */}
@@ -1393,17 +1791,18 @@ export default function App() {
         />
 
         <main
-          className={`mx-auto w-full flex-1 px-4 py-6 sm:px-8 sm:py-9 ${
-            activeView === 'compose' ||
-            activeView === 'bookTemplates' ||
-            activeView === 'leaves' ||
-            activeView === 'outgoingAction'
-              ? 'max-w-[1440px]'
-              : 'max-w-6xl'
+          className={`mx-auto w-full flex-1 px-4 py-5 sm:px-6 sm:py-7 ${
+            themeConfig.contentWidth === 'narrow'
+              ? 'max-w-5xl'
+              : themeConfig.contentWidth === 'wide'
+                ? 'max-w-full'
+                : 'max-w-7xl'
           }`}
         >
           {activeView === 'compose' && (
             <ThreeRectanglesWorkspace
+              workspaceTask={workspaceTask}
+              onSelectWorkspaceTask={setWorkspaceTask}
               originalText={originalText}
               correctedText={correctedText}
               summaryText={summaryText}
@@ -1479,13 +1878,34 @@ export default function App() {
             <StaffDirectoryView
               rawNames={rawNames}
               onChangeNames={handleNamesChange}
+              onConfirmAndAdopt={handleConfirmAndAdoptStaff}
+              onAddStaffMember={handleAddStaffMember}
+              onUpdateStaffMember={handleUpdateStaffMember}
+              onDeleteStaffMember={handleDeleteStaffMember}
+              staffUpdatedAt={staffUpdatedAt}
+              staffUpdatedByName={staffUpdatedByName}
+              staffAuditLog={staffAuditLog}
+              canCreateStaff={authStatus?.user?.role === 'owner' || staffCapabilities.canCreate}
+              canUpdateStaff={authStatus?.user?.role === 'owner' || staffCapabilities.canUpdate}
+              canDeleteStaff={authStatus?.user?.role === 'owner' || staffCapabilities.canDelete}
               onResetDefault={handleResetDefaultNames}
               vehicles={vehicles}
               initialSection={staffSectionTarget}
               sectionNavNonce={staffSectionNonce}
+              authHeaders={authHeaders}
+              isOwner={authStatus?.user?.role === 'owner'}
               onCreateVehicle={handleCreateVehicle}
               onUpdateVehicle={handleUpdateVehicle}
               onDeleteVehicle={handleDeleteVehicle}
+              canCreateVehicle={
+                authStatus?.user?.role === 'owner' || vehicleCapabilities.canCreate
+              }
+              canUpdateVehicle={
+                authStatus?.user?.role === 'owner' || vehicleCapabilities.canUpdate
+              }
+              canDeleteVehicle={
+                authStatus?.user?.role === 'owner' || vehicleCapabilities.canDelete
+              }
             />
           )}
 
@@ -1516,13 +1936,25 @@ export default function App() {
             />
           )}
 
-          {(activeView === 'settings' || activeView === 'theme') && (
+          {activeView === 'theme' && (
+            <ThemeCustomizerView
+              themeConfig={themeConfig}
+              onChangeTheme={handleChangeTheme}
+              onSaveThemeNow={handleSaveThemeNow}
+              onResetDefaults={handleResetThemeDefaults}
+              syncStatus={themeSyncStatus}
+              currentUsername={authStatus?.user?.username ?? null}
+            />
+          )}
+
+          {activeView === 'settings' && (
             <SettingsView
               isDark={themeConfig.isDark}
               onToggleTheme={handleToggleDarkMode}
               themeConfig={themeConfig}
-              onChangeTheme={setThemeConfig}
+              onChangeTheme={handleChangeTheme}
               onResetThemeDefaults={handleResetThemeDefaults}
+              onOpenTheme={() => setActiveView('theme')}
               processingMode={processingMode}
               onChangeProcessingMode={handleChangeProcessingMode}
               memory={memory}

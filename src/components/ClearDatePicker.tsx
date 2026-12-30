@@ -131,7 +131,7 @@ export function ClearDatePicker({
             aria-haspopup="dialog"
             aria-expanded={calendarOpen}
             onClick={() => setCalendarOpen(true)}
-            className="flex h-12 w-full items-center justify-between gap-3 rounded-xl border border-line bg-surface px-4 text-right shadow-sm transition-colors hover:border-accent focus:border-accent focus:outline-none"
+            className="flex h-11 w-full items-center justify-between gap-3 rounded-xl border border-line bg-surface px-3.5 text-right shadow-sm transition-colors hover:border-accent focus:border-accent focus:outline-none"
           >
             <span className="flex items-center gap-2.5 truncate">
               <CalendarDays className="h-5 w-5 shrink-0 text-accent" />
@@ -199,7 +199,7 @@ export function ClearDatePicker({
                     onChange(e.target.value);
                   }
                 }}
-                className="h-12 w-full rounded-xl border border-line bg-surface px-3.5 text-[15.5px] font-bold text-ink focus:border-accent focus:outline-none"
+                className="h-11 w-full rounded-xl border border-line bg-surface px-3 text-[15px] font-bold text-ink focus:border-accent focus:outline-none"
               >
                 {!isInDropdown && (
                   <option value="__custom__">
@@ -224,13 +224,13 @@ export function ClearDatePicker({
                 aria-haspopup="dialog"
                 aria-expanded={calendarOpen}
                 onClick={() => setCalendarOpen(true)}
-                className="flex h-12 w-full items-center justify-between gap-2 rounded-xl border border-line bg-surface px-3.5 shadow-sm transition-colors hover:border-accent focus:border-accent focus:outline-none"
+                className="flex h-11 w-full items-center justify-between gap-2 rounded-xl border border-line bg-surface px-3 shadow-sm transition-colors hover:border-accent focus:border-accent focus:outline-none"
               >
                 <span className="flex items-center gap-2 truncate">
-                  <CalendarDays className="h-5 w-5 shrink-0 text-accent" />
+                  <CalendarDays className="h-4.5 w-4.5 shrink-0 text-accent" />
                   <span
                     dir="ltr"
-                    className="font-mono text-[15.5px] font-bold text-ink"
+                    className="font-mono text-[15px] font-bold text-ink"
                   >
                     {resolvedDisplay ? resolvedDisplay.formatted : 'DD/MM/YYYY'}
                   </span>
@@ -243,7 +243,7 @@ export function ClearDatePicker({
           </div>
 
           {resolvedDisplay && (
-            <div className="flex items-center gap-2 rounded-xl border border-accent/40 bg-accent-soft px-3.5 py-2 text-[15px] font-bold text-rock">
+            <div className="flex items-center gap-2 rounded-xl border border-accent/40 bg-accent-soft px-3.5 py-1.5 text-[14px] font-bold text-rock">
               <CalendarDays className="h-4 w-4 shrink-0 text-accent" />
               <span>
                 التاريخ المختار: {resolvedDisplay.weekdayName} —{' '}

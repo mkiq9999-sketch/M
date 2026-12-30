@@ -24,6 +24,7 @@ import {
   LEAVE_DURATION_OPTIONS,
   LEAVE_TABLE_HEADERS,
   LEAVE_TYPES,
+  normalizeAffiliationType,
   parseLeaveDurationDays,
   type LeaveTableData,
   type LeaveType,
@@ -180,7 +181,7 @@ export function LeavesView({ rawNames, clockOffsetMs = 0 }: LeavesViewProps) {
     () => ({
       employeeId: selectedStaff?.employeeId ?? '',
       jobTitle,
-      affiliationType,
+      affiliationType: normalizeAffiliationType(affiliationType) || AFFILIATION_TYPE_OPTIONS[0],
       regularBalance,
       unpaidBalance,
       sickBalance,
@@ -834,8 +835,8 @@ export function LeavesView({ rawNames, clockOffsetMs = 0 }: LeavesViewProps) {
                       aria-label="نوع الانتساب"
                       data-testid="leave-table-affiliation"
                       autoComplete="off"
-                      value={affiliationType}
-                      onChange={(e) => setAffiliationType(e.target.value)}
+                      value={normalizeAffiliationType(affiliationType) || AFFILIATION_TYPE_OPTIONS[0]}
+                      onChange={(e) => setAffiliationType(normalizeAffiliationType(e.target.value))}
                       className="h-12 w-full min-w-[130px] rounded-lg border border-line bg-surface px-2.5 text-center text-[15.5px] font-bold text-ink focus:border-accent focus:outline-none"
                     >
                       {AFFILIATION_TYPE_OPTIONS.map((aff) => (

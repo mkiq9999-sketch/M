@@ -160,6 +160,7 @@ export function extractPrivateStaffDelta(
   fullEditedRaw: string,
   referenceRaw: string,
 ): string {
+  const refEntries = parseStaffList(String(referenceRaw || ''));
   const refLines = new Set(
     String(referenceRaw || '')
       .split(/\r?\n/)
@@ -167,11 +168,18 @@ export function extractPrivateStaffDelta(
       .filter((l) => l.length > 0 && !l.startsWith('#'))
       .map((l) => normSyncText(l)),
   );
+  const refIdentityKeys = new Set(
+    refEntries.map((e) => `${normSyncText(e.name)}::${e.employeeId.trim()}`),
+  );
   const delta: string[] = [];
   for (const rawLine of String(fullEditedRaw || '').split(/\r?\n/)) {
     const trimmed = rawLine.trim();
     if (!trimmed || trimmed.startsWith('#')) continue;
     if (refLines.has(normSyncText(trimmed))) continue;
+    const parsed = parseStaffList(trimmed)[0];
+    if (parsed && refIdentityKeys.has(`${normSyncText(parsed.name)}::${parsed.employeeId.trim()}`)) {
+      continue;
+    }
     delta.push(trimmed);
   }
   return delta.join('\n');

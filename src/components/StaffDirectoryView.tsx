@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import {
   Search,
@@ -12,17 +12,60 @@ import {
   Trash2,
   Check,
   X,
+  History,
+  BrainCircuit,
 } from 'lucide-react';
-import { normAr, parseStaffList } from '../lib/retrieval';
-import type { VehicleRecord } from '../types';
+import { LearningView } from './LearningView';
+import {
+  analyzeStaffDirectory,
+  normalizeAndConfirmStaffDirectory,
+} from '../lib/staffParser';
+import {
+  searchStaffEntries,
+  searchVehicleRecords,
+} from '../lib/unifiedSearch';
+import type { StaffAuditEntry, StaffEntry, VehicleRecord } from '../types';
+
+export interface StaffConfirmResult {
+  ok: boolean;
+  message?: string;
+  error?: string;
+  confirmedCount?: number;
+  flaggedCount?: number;
+}
 
 interface StaffDirectoryViewProps {
   rawNames: string;
   onChangeNames: (value: string) => void;
+  onConfirmAndAdopt?: (normalizedRaw: string) => Promise<StaffConfirmResult>;
+  onAddStaffMember?: (payload: {
+    name: string;
+    employeeId: string;
+  }) => Promise<{ ok: boolean; error?: string; member?: StaffEntry }>;
+  onUpdateStaffMember?: (payload: {
+    originalLineIndex: number;
+    originalName: string;
+    originalEmployeeId: string;
+    name: string;
+    employeeId: string;
+  }) => Promise<{ ok: boolean; error?: string; member?: StaffEntry }>;
+  onDeleteStaffMember?: (payload: {
+    lineIndex: number;
+    name: string;
+    employeeId: string;
+  }) => Promise<{ ok: boolean; error?: string }>;
+  staffUpdatedAt?: string;
+  staffUpdatedByName?: string;
+  staffAuditLog?: StaffAuditEntry[];
+  canCreateStaff?: boolean;
+  canUpdateStaff?: boolean;
+  canDeleteStaff?: boolean;
   onResetDefault: () => void;
   vehicles: VehicleRecord[];
-  initialSection?: 'staff' | 'vehicles';
+  initialSection?: 'staff' | 'vehicles' | 'learning';
   sectionNavNonce?: number;
+  authHeaders?: Record<string, string> | ((withJson?: boolean) => Record<string, string>);
+  isOwner?: boolean;
   onCreateVehicle: (payload: {
     plateNumber: string;
     vehicleType: string;
@@ -32,24 +75,54 @@ interface StaffDirectoryViewProps {
     id: string,
     payload: { plateNumber: string; vehicleType: string; notes?: string },
   ) => Promise<{ ok: boolean; error?: string; vehicle?: VehicleRecord }>;
-  onDeleteVehicle: (id: string) => Promise<boolean>;
+  onDeleteVehicle: (id: string) => Promise<{ ok: boolean; error?: string }>;
+  canCreateVehicle?: boolean;
+  canUpdateVehicle?: boolean;
+  canDeleteVehicle?: boolean;
 }
 
 export function StaffDirectoryView({
   rawNames,
   onChangeNames,
+  onConfirmAndAdopt,
+  onAddStaffMember,
+  onUpdateStaffMember,
+  onDeleteStaffMember,
+  staffUpdatedAt = '',
+  staffUpdatedByName = '',
+  staffAuditLog = [],
+  canCreateStaff = false,
+  canUpdateStaff = false,
+  canDeleteStaff = false,
   onResetDefault,
   vehicles,
   initialSection = 'staff',
   sectionNavNonce = 0,
+  authHeaders,
+  isOwner = false,
   onCreateVehicle,
   onUpdateVehicle,
   onDeleteVehicle,
+  canCreateVehicle = false,
+  canUpdateVehicle = false,
+  canDeleteVehicle = false,
 }: StaffDirectoryViewProps) {
-  const [section, setSection] = useState<'staff' | 'vehicles'>(initialSection);
+  const [section, setSection] = useState<'staff' | 'vehicles' | 'learning'>(initialSection);
   const [mode, setMode] = useState<'table' | 'edit'>('table');
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<'all' | 'confirmed' | 'review'>('all');
+  const [staffBusy, setStaffBusy] = useState(false);
+  const [staffStatus, setStaffStatus] = useState<{
+    kind: 'success' | 'error';
+    text: string;
+  } | null>(null);
+
+  // Manual Staff Member CRUD state
+  const [staffNameInput, setStaffNameInput] = useState('');
+  const [staffIdInput, setStaffIdInput] = useState('');
+  const [editingMember, setEditingMember] = useState<StaffEntry | null>(null);
+  const [confirmDeleteKey, setConfirmDeleteKey] = useState<string | null>(null);
+  const [showAuditLog, setShowAuditLog] = useState(false);
 
   // Vehicles section state
   const [vehSearch, setVehSearch] = useState('');
@@ -61,6 +134,8 @@ export function StaffDirectoryView({
   const [vehBusy, setVehBusy] = useState(false);
   const [vehError, setVehError] = useState('');
   const [vehSuccess, setVehSuccess] = useState('');
+  const staffFormRef = useRef<HTMLElement | null>(null);
+  const vehicleFormRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
     if (sectionNavNonce > 0) {
@@ -68,37 +143,216 @@ export function StaffDirectoryView({
     }
   }, [initialSection, sectionNavNonce]);
 
-  const entries = useMemo(() => parseStaffList(rawNames), [rawNames]);
-  const reviewCount = useMemo(
-    () => entries.filter((e) => e.needsReview).length,
-    [entries],
-  );
-  const confirmedCount = entries.length - reviewCount;
+  const analysis = useMemo(() => analyzeStaffDirectory(rawNames), [rawNames]);
+  const entries = analysis.entries;
+  const reviewCount = analysis.reviewCount;
+  const confirmedCount = analysis.confirmedCount;
 
-  const filtered = useMemo(() => {
-    const q = normAr(search);
-    return entries.filter((e) => {
-      if (filter === 'review' && !e.needsReview) return false;
-      if (filter === 'confirmed' && e.needsReview) return false;
-      if (!q) return true;
-      return (
-        normAr(e.name).includes(q) ||
-        e.employeeId.includes(search.trim()) ||
-        normAr(e.status).includes(q)
-      );
+  async function handleConfirmAndAdopt() {
+    if (!entries.length) {
+      setStaffStatus({
+        kind: 'error',
+        text: 'لا توجد سجلات منتسبين لاعتمادها. أدخل أو استورد قائمة المنتسبين أولاً.',
+      });
+      return;
+    }
+
+    const normalized = normalizeAndConfirmStaffDirectory(rawNames);
+    setStaffBusy(true);
+    setStaffStatus(null);
+    try {
+      if (onConfirmAndAdopt) {
+        const res = await onConfirmAndAdopt(normalized.normalizedRaw);
+        if (!res.ok) {
+          setStaffStatus({
+            kind: 'error',
+            text: res.error || 'تعذّر اعتماد وحفظ الدليل في قاعدة البيانات.',
+          });
+          return;
+        }
+        const summaryParts = [
+          `تم تأكيد واعتماد (${normalized.confirmedCount}) منتسباً وتحديث جميع الأقسام`,
+        ];
+        if (normalized.flaggedCount > 0) {
+          const detailParts: string[] = [];
+          if (normalized.analysis.duplicateIds.length > 0) {
+            detailParts.push(
+              `أرقام مكررة: ${normalized.analysis.duplicateIds.join('، ')}`,
+            );
+          }
+          if (normalized.analysis.missingIdCount > 0) {
+            detailParts.push(
+              `بدون رقم وظيفي: ${normalized.analysis.missingIdCount}`,
+            );
+          }
+          if (normalized.analysis.truncatedCount > 0) {
+            detailParts.push(
+              `أسماء مبتورة: ${normalized.analysis.truncatedCount}`,
+            );
+          }
+          summaryParts.push(
+            `وأُبقيت (${normalized.flaggedCount}) سجلات قيد المراجعة (${detailParts.join(' · ')}) دون تخمين أو تعديل غير مؤكد`,
+          );
+        }
+        setStaffStatus({
+          kind: 'success',
+          text: res.message || `${summaryParts.join('، ')}.`,
+        });
+      } else {
+        onChangeNames(normalized.normalizedRaw);
+        setStaffStatus({
+          kind: 'success',
+          text: `تم توحيد واعتماد (${normalized.confirmedCount}) منتسباً محلياً.`,
+        });
+      }
+    } finally {
+      setStaffBusy(false);
+    }
+  }
+
+  function resetStaffMemberForm() {
+    setStaffNameInput('');
+    setStaffIdInput('');
+    setEditingMember(null);
+  }
+
+  function startEditStaffMember(entry: StaffEntry) {
+    setEditingMember(entry);
+    setStaffNameInput(entry.name);
+    setStaffIdInput(entry.employeeId);
+    setConfirmDeleteKey(null);
+    setStaffStatus(null);
+    window.requestAnimationFrame(() => {
+      staffFormRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     });
-  }, [entries, search, filter]);
+  }
 
-  const filteredVehicles = useMemo(() => {
-    const q = normAr(vehSearch);
-    if (!q) return vehicles;
-    return vehicles.filter(
-      (v) =>
-        normAr(v.plateNumber).includes(q) ||
-        normAr(v.vehicleType).includes(q) ||
-        normAr(v.notes || '').includes(q),
-    );
-  }, [vehicles, vehSearch]);
+  function formatAuditDate(iso: string): string {
+    if (!iso) return '—';
+    const dt = new Date(iso);
+    if (Number.isNaN(dt.getTime())) return iso;
+    return dt.toLocaleString('ar-IQ', {
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  }
+
+  async function handleSaveStaffMember(e: FormEvent) {
+    e.preventDefault();
+    const name = staffNameInput.trim();
+    const employeeId = staffIdInput.trim();
+
+    if (!name) {
+      setStaffStatus({ kind: 'error', text: 'أدخل الاسم الكامل للمنتسب أولاً.' });
+      return;
+    }
+
+    setStaffBusy(true);
+    setStaffStatus(null);
+    try {
+      if (editingMember) {
+        if (!onUpdateStaffMember) {
+          setStaffStatus({ kind: 'error', text: 'تعديل السجلات غير متاح حالياً.' });
+          return;
+        }
+        const res = await onUpdateStaffMember({
+          originalLineIndex: editingMember.lineIndex,
+          originalName: editingMember.name,
+          originalEmployeeId: editingMember.employeeId,
+          name,
+          employeeId,
+        });
+        if (!res.ok) {
+          setStaffStatus({
+            kind: 'error',
+            text: res.error || 'تعذّر حفظ تعديل المنتسب.',
+          });
+          return;
+        }
+        setStaffStatus({
+          kind: 'success',
+          text: `تم حفظ تعديل المنتسب (${name}) في قاعدة البيانات وتحديث جميع الأقسام.`,
+        });
+        resetStaffMemberForm();
+      } else {
+        if (!onAddStaffMember) {
+          setStaffStatus({ kind: 'error', text: 'إضافة السجلات غير متاحة حالياً.' });
+          return;
+        }
+        const res = await onAddStaffMember({ name, employeeId });
+        if (!res.ok) {
+          setStaffStatus({
+            kind: 'error',
+            text: res.error || 'تعذّرت إضافة المنتسب إلى قاعدة البيانات.',
+          });
+          return;
+        }
+        setStaffStatus({
+          kind: 'success',
+          text: employeeId
+            ? `تمت إضافة المنتسب (${name}) بالرقم الوظيفي (${employeeId}) إلى الدليل المعتمد وتحديث جميع الأقسام.`
+            : `تمت إضافة المنتسب (${name}) بوسم «بدون رقم وظيفي» دون تخمين رقم، وتحديث جميع الأقسام.`,
+        });
+        resetStaffMemberForm();
+      }
+    } finally {
+      setStaffBusy(false);
+    }
+  }
+
+  async function handleConfirmDeleteStaffMember(entry: StaffEntry) {
+    if (!onDeleteStaffMember) return;
+    setStaffBusy(true);
+    setStaffStatus(null);
+    try {
+      const res = await onDeleteStaffMember({
+        lineIndex: entry.lineIndex,
+        name: entry.name,
+        employeeId: entry.employeeId,
+      });
+      if (!res.ok) {
+        setStaffStatus({
+          kind: 'error',
+          text: res.error || 'تعذّر حذف السجل من الدليل المعتمد.',
+        });
+        return;
+      }
+      if (editingMember && editingMember.lineIndex === entry.lineIndex) {
+        resetStaffMemberForm();
+      }
+      setConfirmDeleteKey(null);
+      setStaffStatus({
+        kind: 'success',
+        text: `تم حذف المنتسب (${entry.name}) من الدليل المعتمد وتسجيل العملية في سجل التعديلات.`,
+      });
+    } finally {
+      setStaffBusy(false);
+    }
+  }
+
+  const filtered = useMemo(
+    () =>
+      searchStaffEntries(entries, search, {
+        limit: Infinity,
+        statusFilter: filter,
+        includeAllWhenEmpty: true,
+        matchStatus: true,
+      }),
+    [entries, search, filter],
+  );
+
+  const filteredVehicles = useMemo(
+    () =>
+      searchVehicleRecords(vehicles, vehSearch, {
+        limit: Infinity,
+        includeAllWhenEmpty: true,
+        includeNotes: true,
+      }),
+    [vehicles, vehSearch],
+  );
 
   function resetVehicleForm() {
     setPlateInput('');
@@ -115,6 +369,9 @@ export function StaffDirectoryView({
     setNotesInput(v.notes || '');
     setVehError('');
     setVehSuccess('');
+    window.requestAnimationFrame(() => {
+      vehicleFormRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    });
   }
 
   async function handleSaveVehicle(e: FormEvent) {
@@ -165,13 +422,13 @@ export function StaffDirectoryView({
     setVehError('');
     setVehSuccess('');
     try {
-      const ok = await onDeleteVehicle(id);
-      if (ok) {
+      const res = await onDeleteVehicle(id);
+      if (res.ok) {
         if (editingVehicleId === id) resetVehicleForm();
         setConfirmDeleteId(null);
-        setVehSuccess('تم حذف العجلة من السجل.');
+        setVehSuccess('تم حذف العجلة من السجل الرسمي.');
       } else {
-        setVehError('تعذّر حذف العجلة من السجل.');
+        setVehError(res.error || 'تعذّر حذف العجلة من السجل.');
       }
     } finally {
       setVehBusy(false);
@@ -212,6 +469,19 @@ export function StaffDirectoryView({
             <Truck className="h-5 w-5" />
             <span>عجلات القسم ({vehicles.length})</span>
           </button>
+
+          <button
+            type="button"
+            role="tab"
+            aria-selected={section === 'learning'}
+            onClick={() => setSection('learning')}
+            className={`flex h-11 items-center gap-2 px-5 text-[15px] font-bold ${
+              section === 'learning' ? 'primary-action' : 'btn-secondary'
+            }`}
+          >
+            <BrainCircuit className="h-5 w-5" />
+            <span>التعلم والتحسين</span>
+          </button>
         </div>
 
         {section === 'staff' && (
@@ -242,20 +512,22 @@ export function StaffDirectoryView({
         )}
       </div>
 
-      {section === 'vehicles' ? (
+      {section === 'learning' ? (
+        <LearningView authHeaders={authHeaders} isOwner={isOwner} />
+      ) : section === 'vehicles' ? (
         <div className="space-y-5">
           <div>
             <h1 className="text-[20px] font-bold text-ink">
               قاعدة بيانات عجلات القسم المركزية
             </h1>
             <p className="mt-0.5 text-[13.5px] text-ink-muted">
-              تُستخدم هذه القائمة للتعرف التلقائي على نوع العجلة عند كتابة رقمها داخل قالب «الإيفادات».
-              القاعدة تبدأ فارغة لتُدخل فيها بيانات عجلات القسم الحقيقية مباشرة.
+              تُحفظ هذه القائمة في قاعدة البيانات المركزية (SQLite) وتُعتمد فوراً في قالب «الإيفادات» والمساعد الذكي للتعرف التلقائي على نوع العجلة من رقمها.
             </p>
           </div>
 
           {/* Add / Edit Vehicle Card */}
-          <section className="card-surface p-5">
+          {(canCreateVehicle || editingVehicleId) && (
+          <section ref={vehicleFormRef} className="card-surface p-5">
             <h2 className="mb-3.5 text-[16.5px] font-bold text-rock">
               {editingVehicleId ? 'تعديل بيانات عجلة مسجلة' : 'إضافة عجلة جديدة إلى السجل'}
             </h2>
@@ -372,6 +644,7 @@ export function StaffDirectoryView({
               </div>
             </form>
           </section>
+          )}
 
           {/* Registered Vehicles Table */}
           <section className="card-surface overflow-hidden">
@@ -410,7 +683,9 @@ export function StaffDirectoryView({
                       <th className="px-4 py-2.5">رقم العجلة</th>
                       <th className="px-4 py-2.5">نوع العجلة</th>
                       <th className="px-4 py-2.5">ملاحظات</th>
-                      <th className="w-40 px-4 py-2.5 text-center">إجراءات</th>
+                      {(canUpdateVehicle || canDeleteVehicle) && (
+                        <th className="w-40 px-4 py-2.5 text-center">إجراءات</th>
+                      )}
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-line">
@@ -428,6 +703,7 @@ export function StaffDirectoryView({
                         <td className="px-4 py-2.5 text-[13px] text-ink-muted">
                           {v.notes || '—'}
                         </td>
+                        {(canUpdateVehicle || canDeleteVehicle) && (
                         <td className="px-4 py-2.5">
                           <div className="flex items-center justify-center gap-1.5">
                             {confirmDeleteId === v.id ? (
@@ -450,28 +726,33 @@ export function StaffDirectoryView({
                               </>
                             ) : (
                               <>
-                                <button
-                                  type="button"
-                                  onClick={() => startEditVehicle(v)}
-                                  title="تعديل"
-                                  aria-label={`تعديل العجلة ${v.plateNumber}`}
-                                  className="btn-secondary flex h-8 w-8 items-center justify-center rounded-lg"
-                                >
-                                  <Pencil className="h-4 w-4" />
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => setConfirmDeleteId(v.id)}
-                                  title="حذف"
-                                  aria-label={`حذف العجلة ${v.plateNumber}`}
-                                  className="btn-secondary flex h-8 w-8 items-center justify-center rounded-lg text-danger-ink"
-                                >
-                                  <Trash2 className="h-4 w-4" />
-                                </button>
+                                {canUpdateVehicle && (
+                                  <button
+                                    type="button"
+                                    onClick={() => startEditVehicle(v)}
+                                    title="تعديل"
+                                    aria-label={`تعديل العجلة ${v.plateNumber}`}
+                                    className="btn-secondary flex h-8 w-8 items-center justify-center rounded-lg"
+                                  >
+                                    <Pencil className="h-4 w-4" />
+                                  </button>
+                                )}
+                                {canDeleteVehicle && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmDeleteId(v.id)}
+                                    title="حذف"
+                                    aria-label={`حذف العجلة ${v.plateNumber}`}
+                                    className="btn-secondary flex h-8 w-8 items-center justify-center rounded-lg text-danger-ink"
+                                  >
+                                    <Trash2 className="h-4 w-4" />
+                                  </button>
+                                )}
                               </>
                             )}
                           </div>
                         </td>
+                        )}
                       </tr>
                     ))}
                   </tbody>
@@ -482,123 +763,362 @@ export function StaffDirectoryView({
         </div>
       ) : (
         <>
-          <div>
-            <h1 className="text-[20px] font-bold text-ink">
-              قائمة الأسماء والأرقام الوظيفية المعتمدة
-            </h1>
-            <p className="mt-0.5 text-[13.5px] text-ink-muted">
-              الإجمالي:{' '}
-              <span className="font-mono tabular-nums">{entries.length}</span> منتسب
-              {' · '}
-              مؤكد:{' '}
-              <span className="font-mono tabular-nums">{confirmedCount}</span>
-              {reviewCount > 0 && (
-                <>
-                  {' · '}
-                  <span className="font-medium text-warn-ink">
-                    للمراجعة (رقم مكرر):{' '}
-                    <span className="font-mono tabular-nums">{reviewCount}</span>
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h1 className="text-[20px] font-bold text-ink">
+                قائمة الأسماء والأرقام الوظيفية المعتمدة
+              </h1>
+              <p className="mt-0.5 text-[13.5px] text-ink-muted">
+                الإجمالي:{' '}
+                <span className="font-mono tabular-nums">{entries.length}</span> منتسب
+                {' · '}
+                مؤكد ومعتمد:{' '}
+                <span className="font-mono font-semibold text-accent tabular-nums">
+                  {confirmedCount}
+                </span>
+                {reviewCount > 0 && (
+                  <>
+                    {' · '}
+                    <span className="font-medium text-warn-ink">
+                      للمراجعة:{' '}
+                      <span className="font-mono tabular-nums">{reviewCount}</span>
+                      {analysis.duplicateIds.length > 0 &&
+                        ` (مكرر: ${analysis.duplicateIds.length})`}
+                      {analysis.missingIdCount > 0 &&
+                        ` (بدون رقم: ${analysis.missingIdCount})`}
+                      {analysis.truncatedCount > 0 &&
+                        ` (مبتور: ${analysis.truncatedCount})`}
+                    </span>
+                  </>
+                )}
+              </p>
+              {(staffUpdatedAt || staffUpdatedByName) && (
+                <p className="mt-1 text-[12.5px] text-ink-muted">
+                  آخر تعديل:{' '}
+                  <span className="font-medium text-ink">
+                    {formatAuditDate(staffUpdatedAt)}
                   </span>
-                </>
+                  {staffUpdatedByName && (
+                    <>
+                      {' · '}بواسطة:{' '}
+                      <span className="font-medium text-ink">{staffUpdatedByName}</span>
+                    </>
+                  )}
+                </p>
               )}
-            </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setShowAuditLog((prev) => !prev)}
+                className="btn-secondary flex h-11 items-center gap-1.5 px-3.5 text-[13.5px] font-semibold"
+              >
+                <History className="h-4 w-4" />
+                <span>سجل التعديلات ({staffAuditLog.length})</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={staffBusy || entries.length === 0}
+                onClick={handleConfirmAndAdopt}
+                className="primary-action flex h-11 items-center gap-2 px-4 text-[14px] font-bold disabled:opacity-50"
+              >
+                <CheckCircle2 className="h-5 w-5" />
+                <span>
+                  {staffBusy
+                    ? 'جارٍ الاعتماد...'
+                    : 'اعتماد وتأكيد البيانات في جميع الأقسام'}
+                </span>
+              </button>
+            </div>
           </div>
 
-          {mode === 'table' ? (
+          {staffStatus && (
+            <div
+              role={staffStatus.kind === 'error' ? 'alert' : 'status'}
+              className={`flex items-start gap-2 rounded-xl border px-4 py-3 text-[13.5px] font-semibold ${
+                staffStatus.kind === 'error'
+                  ? 'border-danger-ink/40 bg-danger-surface text-danger-ink'
+                  : 'border-accent/35 bg-accent-soft text-accent'
+              }`}
+            >
+              {staffStatus.kind === 'error' ? (
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+              ) : (
+                <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
+              )}
+              <span>{staffStatus.text}</span>
+            </div>
+          )}
+
+          {showAuditLog && (
             <section className="card-surface overflow-hidden">
-              {/* Search and filter bar */}
-              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line px-4 py-3 sm:px-5">
-                <div className="relative min-w-[220px] max-w-md flex-1">
-                  <Search className="pointer-events-none absolute right-3.5 top-1/2 h-5 w-5 -translate-y-1/2 text-ink-muted" />
-                  <input
-                    type="search"
-                    value={search}
-                    onChange={(e) => setSearch(e.target.value)}
-                    placeholder="ابحث بالاسم أو الرقم الوظيفي..."
-                    className="h-11 w-full rounded-xl border border-line bg-canvas pr-11 pl-3.5 text-[14.5px] text-ink placeholder:text-ink-muted/70 focus:border-accent focus:outline-none"
-                  />
-                </div>
-
-                <div className="flex items-center gap-4 text-[13px]">
-                  {(
-                    [
-                      { id: 'all', label: `الكل (${entries.length})` },
-                      { id: 'confirmed', label: `مؤكد (${confirmedCount})` },
-                      { id: 'review', label: `للمراجعة (${reviewCount})` },
-                    ] as const
-                  ).map((tab) => (
-                    <button
-                      key={tab.id}
-                      type="button"
-                      onClick={() => setFilter(tab.id)}
-                      className={`border-b-2 pb-1 font-medium transition-colors tabular-nums ${
-                        filter === tab.id
-                          ? 'border-accent text-accent'
-                          : 'border-transparent text-ink-muted hover:text-ink'
-                      }`}
-                    >
-                      {tab.label}
-                    </button>
-                  ))}
-                </div>
+              <div className="flex items-center justify-between border-b border-line px-4 py-3 sm:px-5">
+                <h2 className="text-[15px] font-bold text-rock">
+                  سجل التعديلات السابقة على دليل المنتسبين
+                </h2>
+                <button
+                  type="button"
+                  onClick={() => setShowAuditLog(false)}
+                  className="btn-secondary px-2.5 py-1 text-[12.5px]"
+                >
+                  إغلاق
+                </button>
               </div>
-
-              {filtered.length === 0 ? (
-                <div className="px-5 py-10 text-center text-[13.5px] text-ink-muted">
-                  لا توجد نتائج مطابقة للبحث الحالي.
+              {staffAuditLog.length === 0 ? (
+                <div className="px-5 py-6 text-center text-[13.5px] text-ink-muted">
+                  لا توجد تعديلات مسجّلة حتى الآن.
                 </div>
               ) : (
-                <div className="max-h-[580px] overflow-auto">
-                  <table className="w-full text-right text-[13.5px]">
-                    <thead className="sticky top-0 z-10 border-b border-line bg-surface-muted text-[12px] font-semibold text-ink-muted">
-                      <tr>
-                        <th className="w-12 px-4 py-2.5 text-center">#</th>
-                        <th className="px-4 py-2.5">الاسم الكامل</th>
-                        <th className="w-32 px-4 py-2.5 text-left">الرقم الوظيفي</th>
-                        <th className="w-40 px-4 py-2.5">الحالة</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-line">
-                      {filtered.map((entry, idx) => (
-                        <tr
-                          key={`${entry.lineIndex}-${entry.employeeId}`}
-                          className={`transition-colors hover:bg-accent-soft/40 ${
-                            entry.needsReview ? 'bg-warn-surface/55' : ''
-                          }`}
-                        >
-                          <td className="px-4 py-2.5 text-center font-mono text-[12px] text-ink-muted tabular-nums">
-                            {idx + 1}
-                          </td>
-                          <td className="px-4 py-2.5 font-medium text-ink">
-                            {entry.name}
-                          </td>
-                          <td className="px-4 py-2.5 text-left font-mono text-[13px] text-ink tabular-nums">
-                            {entry.employeeId || '—'}
-                          </td>
-                          <td className="px-4 py-2.5 text-[12.5px]">
-                            {entry.needsReview ? (
-                              <span className="inline-flex items-center gap-1.5 font-medium text-warn-ink">
-                                <AlertTriangle className="h-[18px] w-[18px] shrink-0" />
-                                <span>
-                                  {entry.status === 'تحقق_الرقم_مكرر'
-                                    ? 'تحقق (رقم مكرر)'
-                                    : entry.status}
-                                </span>
-                              </span>
-                            ) : (
-                              <span className="inline-flex items-center gap-1.5 text-accent">
-                                <CheckCircle2 className="h-[18px] w-[18px] shrink-0" />
-                                <span>{entry.status}</span>
-                              </span>
-                            )}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
+                <div className="max-h-64 divide-y divide-line overflow-auto">
+                  {staffAuditLog.map((log) => (
+                    <div key={log.id} className="px-4 py-2.5 text-[13px] sm:px-5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-semibold text-ink">{log.summary}</span>
+                        <span className="text-[12px] text-ink-muted">
+                          {log.actorName} · {formatAuditDate(log.createdAt)}
+                        </span>
+                      </div>
+                    </div>
+                  ))}
                 </div>
               )}
             </section>
+          )}
+
+          {mode === 'table' ? (
+            <div className="space-y-4">
+              {(canCreateStaff || editingMember) && (
+                <section ref={staffFormRef} className="card-surface p-4 sm:p-5">
+                  <h2 className="mb-3 text-[15.5px] font-bold text-rock">
+                    {editingMember
+                      ? `تعديل بيانات المنتسب: ${editingMember.name}`
+                      : 'إضافة منتسب جديد إلى الدليل المعتمد'}
+                  </h2>
+                  <form
+                    onSubmit={handleSaveStaffMember}
+                    className="grid grid-cols-1 gap-3 md:grid-cols-12 md:items-end"
+                  >
+                    <div className="md:col-span-6">
+                      <label
+                        htmlFor="staff-member-name"
+                        className="mb-1.5 block text-[13.5px] font-bold text-rock"
+                      >
+                        الاسم الرباعي الكامل <span className="text-danger-ink">*</span>
+                      </label>
+                      <input
+                        id="staff-member-name"
+                        type="text"
+                        value={staffNameInput}
+                        onChange={(e) => setStaffNameInput(e.target.value)}
+                        placeholder="أدخل الاسم الرباعي كما في السجل الرسمي..."
+                        className="h-11 w-full rounded-xl border border-line bg-canvas px-3.5 text-[14.5px] font-medium text-ink focus:border-accent focus:outline-none"
+                      />
+                    </div>
+                    <div className="md:col-span-3">
+                      <label
+                        htmlFor="staff-member-id"
+                        className="mb-1.5 block text-[13.5px] font-bold text-rock"
+                      >
+                        الرقم الوظيفي (اختياري)
+                      </label>
+                      <input
+                        id="staff-member-id"
+                        type="text"
+                        inputMode="numeric"
+                        value={staffIdInput}
+                        onChange={(e) => setStaffIdInput(e.target.value)}
+                        placeholder="يُترك فارغاً إذا غير متوفر"
+                        className="h-11 w-full rounded-xl border border-line bg-canvas px-3.5 font-mono text-[14.5px] text-ink focus:border-accent focus:outline-none"
+                      />
+                    </div>
+                    <div className="flex items-center gap-2 md:col-span-3">
+                      <button
+                        type="submit"
+                        disabled={staffBusy}
+                        className="primary-action flex h-11 flex-1 items-center justify-center gap-1.5 px-4 text-[14px] font-bold disabled:opacity-50"
+                      >
+                        {editingMember ? (
+                          <>
+                            <Check className="h-4 w-4" />
+                            <span>حفظ التعديل</span>
+                          </>
+                        ) : (
+                          <>
+                            <Plus className="h-4 w-4" />
+                            <span>إضافة</span>
+                          </>
+                        )}
+                      </button>
+                      {editingMember && (
+                        <button
+                          type="button"
+                          onClick={resetStaffMemberForm}
+                          title="إلغاء التعديل"
+                          aria-label="إلغاء التعديل"
+                          className="btn-secondary flex h-11 items-center justify-center gap-1 px-3 text-[13.5px]"
+                        >
+                          <X className="h-4 w-4" />
+                          <span>إلغاء</span>
+                        </button>
+                      )}
+                    </div>
+                  </form>
+                </section>
+              )}
+
+              <section className="card-surface overflow-hidden">
+                {/* Search and filter bar */}
+                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line px-4 py-3 sm:px-5">
+                  <div className="relative min-w-[220px] max-w-md flex-1">
+                    <Search className="pointer-events-none absolute right-3.5 top-1/2 h-5 w-5 -translate-y-1/2 text-ink-muted" />
+                    <input
+                      type="search"
+                      value={search}
+                      onChange={(e) => setSearch(e.target.value)}
+                      placeholder="ابحث بالاسم أو الرقم الوظيفي..."
+                      className="h-11 w-full rounded-xl border border-line bg-canvas pr-11 pl-3.5 text-[14.5px] text-ink placeholder:text-ink-muted/70 focus:border-accent focus:outline-none"
+                    />
+                  </div>
+
+                  <div className="flex items-center gap-4 text-[13px]">
+                    {(
+                      [
+                        { id: 'all', label: `الكل (${entries.length})` },
+                        { id: 'confirmed', label: `مؤكد (${confirmedCount})` },
+                        { id: 'review', label: `للمراجعة (${reviewCount})` },
+                      ] as const
+                    ).map((tab) => (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        onClick={() => setFilter(tab.id)}
+                        className={`border-b-2 pb-1 font-medium transition-colors tabular-nums ${
+                          filter === tab.id
+                            ? 'border-accent text-accent'
+                            : 'border-transparent text-ink-muted hover:text-ink'
+                        }`}
+                      >
+                        {tab.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {filtered.length === 0 ? (
+                  <div className="px-5 py-10 text-center text-[13.5px] text-ink-muted">
+                    لا توجد نتائج مطابقة للبحث الحالي.
+                  </div>
+                ) : (
+                  <div className="max-h-[580px] overflow-auto">
+                    <table className="w-full text-right text-[13.5px]">
+                      <thead className="sticky top-0 z-10 border-b border-line bg-surface-muted text-[12px] font-semibold text-ink-muted">
+                        <tr>
+                          <th className="w-12 px-4 py-2.5 text-center">#</th>
+                          <th className="px-4 py-2.5">الاسم الكامل</th>
+                          <th className="w-32 px-4 py-2.5 text-left">الرقم الوظيفي</th>
+                          <th className="w-40 px-4 py-2.5">الحالة</th>
+                          {(canUpdateStaff || canDeleteStaff) && (
+                            <th className="w-40 px-4 py-2.5 text-center">إجراءات</th>
+                          )}
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-line">
+                        {filtered.map((entry, idx) => {
+                          const rowKey = `${entry.lineIndex}-${entry.employeeId}-${entry.name}`;
+                          return (
+                            <tr
+                              key={rowKey}
+                              className={`transition-colors hover:bg-accent-soft/40 ${
+                                entry.needsReview ? 'bg-warn-surface/55' : ''
+                              }`}
+                            >
+                              <td className="px-4 py-2.5 text-center font-mono text-[12px] text-ink-muted tabular-nums">
+                                {idx + 1}
+                              </td>
+                              <td className="min-w-[200px] whitespace-normal break-words px-4 py-2.5 font-medium leading-snug text-ink">
+                                {entry.name}
+                              </td>
+                              <td className="px-4 py-2.5 text-left font-mono text-[13px] text-ink tabular-nums">
+                                {entry.employeeId || '—'}
+                              </td>
+                              <td className="px-4 py-2.5 text-[12.5px]">
+                                {entry.needsReview ? (
+                                  <span className="inline-flex items-center gap-1.5 font-medium text-warn-ink">
+                                    <AlertTriangle className="h-[18px] w-[18px] shrink-0" />
+                                    <span>
+                                      {entry.status === 'تحقق_الرقم_مكرر'
+                                        ? 'تحقق (رقم مكرر)'
+                                        : entry.status}
+                                    </span>
+                                  </span>
+                                ) : (
+                                  <span className="inline-flex items-center gap-1.5 text-accent">
+                                    <CheckCircle2 className="h-[18px] w-[18px] shrink-0" />
+                                    <span>{entry.status}</span>
+                                  </span>
+                                )}
+                              </td>
+                              {(canUpdateStaff || canDeleteStaff) && (
+                                <td className="px-4 py-2.5">
+                                  <div className="flex items-center justify-center gap-1.5">
+                                    {confirmDeleteKey === rowKey ? (
+                                      <>
+                                        <button
+                                          type="button"
+                                          disabled={staffBusy}
+                                          onClick={() => handleConfirmDeleteStaffMember(entry)}
+                                          className="rounded-lg border border-danger-ink/40 bg-danger-surface px-2.5 py-1 text-[12px] font-bold text-danger-ink"
+                                        >
+                                          تأكيد الحذف
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => setConfirmDeleteKey(null)}
+                                          className="btn-secondary px-2 py-1 text-[12px]"
+                                        >
+                                          إلغاء
+                                        </button>
+                                      </>
+                                    ) : (
+                                      <>
+                                        {canUpdateStaff && (
+                                          <button
+                                            type="button"
+                                            onClick={() => startEditStaffMember(entry)}
+                                            title="تعديل"
+                                            aria-label={`تعديل المنتسب ${entry.name}`}
+                                            className="btn-secondary flex h-8 w-8 items-center justify-center rounded-lg"
+                                          >
+                                            <Pencil className="h-4 w-4" />
+                                          </button>
+                                        )}
+                                        {canDeleteStaff && (
+                                          <button
+                                            type="button"
+                                            onClick={() => setConfirmDeleteKey(rowKey)}
+                                            title="حذف"
+                                            aria-label={`حذف المنتسب ${entry.name}`}
+                                            className="btn-secondary flex h-8 w-8 items-center justify-center rounded-lg text-danger-ink"
+                                          >
+                                            <Trash2 className="h-4 w-4" />
+                                          </button>
+                                        )}
+                                      </>
+                                    )}
+                                  </div>
+                                </td>
+                              )}
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </section>
+            </div>
           ) : (
             <section className="card-surface p-4 sm:p-5">
               <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
@@ -625,7 +1145,7 @@ export function StaffDirectoryView({
                 className="w-full resize-y rounded-lg border border-line bg-canvas px-3.5 py-3 font-mono text-[13px] leading-relaxed text-ink focus:border-accent focus:outline-none"
               />
               <p className="mt-2.5 text-[12.5px] text-ink-muted">
-                تُحفظ التعديلات تلقائياً في هذا المتصفح. الأسطر الموسومة بـ «تحقق_الرقم_مكرر» لن يستخدم المساعد رقمها وسيسألك عنها.
+                تُقبل الصيغ: «الاسم | الرقم | الحالة» أو «الاسم / الرقم الوظيفي (الرقم)». عند الضغط على «اعتماد وتأكيد البيانات في جميع الأقسام» تُحفظ السجلات المؤكدة في SQLite وتُعمَّم فوراً على المساعد الذكي والإيفادات والإجازات والتأييدات والقوالب الديناميكية والصادر، بينما تبقى الأرقام المكررة أو الناقصة أو الأسماء المبتورة موسومة للمراجعة دون تخمين.
               </p>
             </section>
           )}

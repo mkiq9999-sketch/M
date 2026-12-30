@@ -11,21 +11,48 @@ export type ActiveView =
   | 'theme'
   | 'settings';
 
+export type WorkspaceTask =
+  | 'assistant'
+  | 'daily_position'
+  | 'leaves'
+  | 'mobashara'
+  | 'dispatch'
+  | 'outgoing_action'
+  | 'endorsements';
+
 export type RequestMode = 'write' | 'fix';
 
 export type ProcessingMode = 'auto' | 'manual';
 
 export type QuickActionId = 'analyze' | 'proofread' | 'extract' | 'refine' | 'types';
 
+export type ColorStyleMode = 'calm' | 'vivid';
+export type UiDensityMode = 'comfortable' | 'compact';
+export type SidebarWidthMode = 'compact' | 'normal' | 'wide';
+export type ContentWidthMode = 'narrow' | 'balanced' | 'wide';
+
 export interface CustomThemeConfig {
   isDark: boolean;
   accentColor: string;
   bgColor: string; // '' means default
   textColor: string; // '' means default
+  fieldBgColor: string; // '' means default
+  fieldBorderColor: string; // '' means default
+  buttonColor: string; // '' means default
+  buttonTextColor: string; // '' means default
+  colorStyle: ColorStyleMode;
   fontFamily: string;
-  fontSize: number; // 14 | 16 | 18 | 20
-  cardRadius: string; // '0px' | '0.75rem' | '1rem' | '1.5rem'
-  lineHeight: number; // 1.5 | 1.8 | 2.1
+  fontSize: number; // custom px (12..24)
+  inputFontSize: number; // custom px (12..24)
+  density: UiDensityMode;
+  sidebarWidth: SidebarWidthMode;
+  contentWidth: ContentWidthMode;
+  cardRadius: string; // e.g. '0px'..'32px' or rem
+  lineHeight: number; // custom (1.3..2.4)
+  showSecondaryInfo: boolean;
+  showSidebarClock: boolean;
+  showNavCounts: boolean;
+  presetId?: string;
 }
 
 export interface ExampleItem {
@@ -172,6 +199,17 @@ export interface StaffEntry {
   status: string;
   needsReview: boolean;
   raw: string;
+}
+
+export interface StaffAuditEntry {
+  id: number;
+  action: 'import' | 'create' | 'update' | 'delete' | 'replace';
+  summary: string;
+  actorId: string;
+  actorName: string;
+  before?: unknown;
+  after?: unknown;
+  createdAt: string;
 }
 
 export interface ParsedLetter {
