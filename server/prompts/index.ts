@@ -203,6 +203,9 @@ export function buildGenerationSystemPrompt(params: {
     requestAnalysis: params.requestAnalysis,
   });
 
+  if (params.taskClassification.internalTask === 'general_chat') {
+    return intentRule;
+  }
   if (params.taskClassification.internalTask === 'fix' || params.isGeneral) {
     return [intentRule, DATE_RULES].join('\n\n');
   }

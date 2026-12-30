@@ -6,6 +6,7 @@ import {
   resolveStaffMentions,
   sanitizeForbiddenDispatchPhrases,
   verifyAssistantOutput,
+  type InternalTaskType,
   type PositionReportScope,
   type ResolvedPositionDate,
   type StaffResolutionReport,
@@ -67,6 +68,8 @@ export interface CentralVerificationInput {
   source: VerificationSource;
   text: string;
   intent?: TaskIntent;
+  internalTask?: InternalTaskType;
+  bypassGeneralVerification?: boolean;
   userRequest?: string;
   previousLetter?: string;
   qtype?: string;
@@ -85,6 +88,7 @@ export interface CentralVerificationInput {
 export interface CentralVerificationResult {
   status: VerificationGateStatus;
   passed: boolean;
+  bypassed?: boolean;
   finalText: string;
   repaired: boolean;
   reverified: boolean;
@@ -508,6 +512,23 @@ export function runCentralVerificationGate(
 ): CentralVerificationResult {
   const intent: TaskIntent = input.intent ?? defaultIntentForSource(input.source);
   const initialText = String(input.text ?? '').trim();
+
+  // General non-administrative chat / questions bypass administrative verification & mutations
+  if (input.bypassGeneralVerification || input.internalTask === 'general_chat') {
+    const passed = initialText.length > 0 || Boolean(input.allowEmptyText);
+    return {
+      status: passed ? 'passed' : 'blocked',
+      passed,
+      bypassed: true,
+      finalText: initialText,
+      repaired: false,
+      reverified: false,
+      autoRepairs: [],
+      beforeIssues: passed ? [] : ['النص الناتج فارغ.'],
+      issues: passed ? [] : ['النص الناتج فارغ.'],
+      warnings: [],
+    };
+  }
 
   // 1. Evaluate draft BEFORE any deterministic auto-repair
   const beforeEval = evaluateDraftIntegrity(initialText, input, intent);

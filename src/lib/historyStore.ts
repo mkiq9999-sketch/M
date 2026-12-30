@@ -102,3 +102,20 @@ export function clearHistory(userId: string): { ok: boolean; error?: string } {
     return { ok: false, error: 'تعذّر مسح السجل حالياً.' };
   }
 }
+
+export function clampHistoryItem(item: HistoryRecord): HistoryRecord {
+  return clampRecord(item);
+}
+
+export function normalizeHistoryList(records: HistoryRecord[]): HistoryRecord[] {
+  return records.slice(0, MAX_HISTORY_ITEMS).map(clampRecord);
+}
+
+export function purgeLocalHistoryStorage(userId: string): void {
+  try {
+    window.localStorage.removeItem(historyKey(userId));
+    window.localStorage.removeItem(backupKey(userId));
+  } catch {
+    // ignore
+  }
+}

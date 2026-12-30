@@ -260,3 +260,21 @@ export function createPendingSuggestion(
     : null;
   return { suggestion, conflict };
 }
+
+export function purgeLocalMemoryStorage(
+  userId: string,
+  purgeCustomNames = false,
+  purgePreMigrationBackup = false,
+): void {
+  try {
+    window.localStorage.removeItem(memoryStorageKey(userId));
+    if (purgeCustomNames) {
+      window.localStorage.removeItem(NAMES_KEY);
+    }
+    if (purgePreMigrationBackup) {
+      window.localStorage.removeItem(preMigrationBackupKey(userId));
+    }
+  } catch {
+    // ignore
+  }
+}

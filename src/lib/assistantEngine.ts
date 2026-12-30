@@ -817,7 +817,7 @@ export function analyzeUserRequest(
     /^(مرحبا|اهلا|السلام عليكم|وعليكم السلام|صباح الخير|مساء الخير|من انت|ما وظيفتك|من صنعك|شكرا|تسلم|جزاك الله|الله يعطيك العافيه|يعطيك العافيه)/.test(
       q,
     ) ||
-    /^(كيف|لماذا|شنو|شلون|ليش|متي|اين|هل يمكنك|هل تستطيع|اشرح|ما هو|ما هي|ما معني|ما الفرق|ما المقصود|كم عدد|اخبرني|عرفني|وضحلي|فهمني)(?=\s|$)/.test(
+    /^(كيف|لماذا|شنو|شلون|ليش|متي|اين|هل|ما|من|كم|ماذا|هل يمكنك|هل تستطيع|اشرح|ما هو|ما هي|ما معني|ما الفرق|ما المقصود|كم عدد|اخبرني|عرفني|وضحلي|فهمني)(?=\s|$)/.test(
       q,
     ) ||
     raw.endsWith('؟') ||
@@ -1052,9 +1052,11 @@ export function analyzeUserRequest(
   }
 
   // 6. Administrative Q&A («الاستفسارات الإدارية»)
+  const hasAdminKeyword = /(?:اجازه|ايفاد|ترفيع|علاوه|مخصصات|مباشره|باشر|انفكاك|انفك|صرف|مكافاه|اداري|اداريه|اداريا|معامله|كتاب|دوام|ملاك|تعيين|تقاعد|رقم وظيفي|سلفه|شراء|لجنه|تاييد|شكر|استمراريه|اجراء|هامش|ضوابط|شروط)/.test(q);
   const isAdministrativeQA =
     !hasCreationCommand &&
     !hasColloquialDispatchCues(raw) &&
+    hasAdminKeyword &&
     /(ما هي شروط|كيف يتم احتساب|ما هو الهامش|ما الفرق بين|ما هي ضوابط|ما الاجراء|شنو الاجراء|شنو المقصود|ما المقصود|شنو يعني|ما معني|الاجراء الاداري|المعامله الاداريه|هل يجوز الجمع|كيف يكتب كتاب|شروط منح|ضوابط الترفيع|تعليمات المباشره)/.test(
       q,
     ) &&
@@ -1164,8 +1166,24 @@ export function analyzeUserRequest(
   }
 
   // 9. General Chat / General Questions
-  const colloquialDispatchWrite = !isQuestionPhrasing && hasColloquialDispatchCues(raw);
-  const strongDomainCue = domain !== 'غير محدد' && !isQuestionPhrasing;
+  const isGeneralGenerativeCommand =
+    /^(?:اشرح|وضح|وضحلي|فسر|فسرلي|لخص|لخصلي|قارن بين|حدثني|تحدث عن|عرفني|اخبرني|اذكر لي|عدد لي|ترجم|ترجملي|اقترح لي|اعطني نصائح|اعطني افكار|انطيني افكار|اعطني مثال|اعطني امثله|هات مثال|اكتب نبذه|اكتب لي نبذه|اكتب مقال|اكتب لي مقال|اكتب قصه|اكتب فقره عن|ما عاصمه|ما اسباب|ما فوائد|ما اضرار|ما اهميه|ما تعريف|ما حكم|ما اطول|ما اكبر|ما اصغر|ما اقدم|ما احدث|ما نوع|ماهو|ماهي|من هو|من هي|كم عدد|كم تبلغ|كم يبعد|كم يستغرق|اين |متي |لماذا |كيف |هل )(?=\s|$)/.test(
+      q,
+    ) ||
+    /(?:اريد منك ان تشرح|اريد اعرف|حاب اسال|عندي سؤال|ممكن تشرح|ممكن توضح|ممكن تكتب لي نبذه)/.test(
+      q,
+    );
+
+  const isGeneralScienceOrTechQuestion =
+    /(?:الذكاء الاصطناعي|تعلم الاله|التضخم|الحوسبه السحابيه|فيزياء|كيمياء|فلك|برمجه|تطوير برمجيات|تكنولوجيا|ترجمه)/.test(
+      q,
+    ) ||
+    (!hasAdminKeyword && /(?:ما الفرق بين|ما معني|ما معنى|ما المقصود|شنو يعني|اشرح|وضح|تحدث عن|لخص)/.test(q));
+
+  const colloquialDispatchWrite =
+    !isQuestionPhrasing && !isGeneralGenerativeCommand && hasColloquialDispatchCues(raw);
+  const strongDomainCue =
+    !isGeneralScienceOrTechQuestion && domain !== 'غير محدد' && !isQuestionPhrasing && !isGeneralGenerativeCommand;
   const strongLetterKeywords =
     colloquialDispatchWrite ||
     hasCreationCommand ||
@@ -1174,7 +1192,7 @@ export function analyzeUserRequest(
       q,
     );
 
-  if (!strongLetterKeywords && isQuestionPhrasing) {
+  if (!strongLetterKeywords && (isQuestionPhrasing || isGeneralGenerativeCommand || isGeneralScienceOrTechQuestion)) {
     return buildResult({
       primaryIntent: 'general_chat',
       operationType: 'محادثة أو سؤال عام',
@@ -1241,10 +1259,12 @@ export function analyzeUserRequest(
   const looksLikeAlreadyWrittenText =
     raw.length >= 25 &&
     !hasCreationCommand &&
+    !isGeneralGenerativeCommand &&
+    !isQuestionPhrasing &&
     ((/(يرجي التفضل|نرجو التفضل|اشاره الي|نود اعلامكم|نرفق لكم|تحيه طيبه|السلام عليكم ورحمه|تفضلوا|مع التقدير|الموما اليه|للتفضل بالعلم|للتفضل بالاطلاع)/.test(
       q,
     )) ||
-      (wordCount >= 6 && !/^(خلي|سوي|اريد|اكتب|عدل|شيل|ضيف)(?=\s|$)/.test(q)));
+      (wordCount >= 8 && !/^(خلي|سوي|اريد|اكتب|عدل|شيل|ضيف|لخص|اشرح|وضح|قارن|تحدث|ترجم)(?=\s|$)/.test(q)));
 
   if (looksLikeAlreadyWrittenText) {
     return buildResult({
